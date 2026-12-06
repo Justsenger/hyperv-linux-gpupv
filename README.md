@@ -69,7 +69,7 @@ sudo mount -L GPUPV /mnt && sudo sh /mnt/setup
 
 ### 手动使用宿主脚本（不依赖 ExHyperV）
 
-在 Windows 管理员 PowerShell 7.4+ 中制作包含驱动和安装器的 UDF 光盘（需先在 Hyper-V 中为虚拟机分配 GPU 分区）：
+在 Windows 管理员 PowerShell（支持内置 Windows PowerShell 5.1 与 PowerShell 7+）中制作包含驱动和安装器的 UDF 光盘（需先在 Hyper-V 中为虚拟机分配 GPU 分区）：
 
 ```powershell
 # 查看可分区显卡名称

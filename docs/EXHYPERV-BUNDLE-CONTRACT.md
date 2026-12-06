@@ -1,6 +1,6 @@
-# ExHyperV 合盘契约 v1
+# ExHyperV 合盘契约 v1（含单源精简扩展）
 
-每个 Release 提供 linuxpv-bundle-x86_64-VERSION.zip、linuxpv-bundle-aarch64-VERSION.zip、纯源码 ZIP 与 SHA256SUMS。先按清单校验完整 ZIP。Windows OSArchitecture 的 X64 对应 x86_64，Arm64 对应 aarch64。检查 ZIP 根的 manifest.json，拒绝不匹配的 arch 或不支持的 schemaVersion。
+每个 Release 提供 `linuxpv-bundle-x86_64-VERSION.zip`、`linuxpv-bundle-aarch64-VERSION.zip`、纯源码 ZIP 与 `SHA256SUMS`。先按清单校验完整 ZIP。Windows `OSArchitecture` 的 `X64` 对应 `x86_64`，`Arm64` 对应 `aarch64`。检查 ZIP 根的 `manifest.json`，拒绝不匹配的 `arch` 或不支持的 `schemaVersion`。
 
 ```json
 {
@@ -11,17 +11,51 @@
 }
 ```
 
-将 ZIP 解到新的暂存目录。保留 lib/、kernel/、guest/、prebuilt/index.json、prebuilt/ARCH/RELEASE/dxgkrnl.ko、LICENSE 与根目录引导脚本 setup（转发至 guest/setup）。prebuilt/index.json 与 manifest.kernels 相同。ELF 为小端 64 位，x86_64 的 e_machine 为 62，aarch64 为 183；模块为 ET_REL，运行库为 ET_DYN，探针可为 ET_EXEC 或 ET_DYN。
+将 ZIP 解到新的暂存目录。保留 `lib/`、`kernel/`、`guest/`、`prebuilt/index.json`、`prebuilt/ARCH/RELEASE/dxgkrnl.ko`、`LICENSE` 与根目录引导脚本 `setup`（转发至 `guest/setup`）。`prebuilt/index.json` 与 `manifest.kernels` 相同。ELF 为小端 64 位，`x86_64` 的 `e_machine` 为 `62`，`aarch64` 为 `183`；模块为 `ET_REL (1)`，运行库为 `ET_DYN (3)`，探针与工具可为 `ET_EXEC (2)` 或 `ET_DYN (3)`。
 
-对每个已分配的 GPU，读取实际 PnP 驱动软件键、主和伴随 INF，将原厂目录完整复制至 drivers/PackageDir。带 NTamd64 或 NTarm64 装饰的 INF Directory/CopyFiles 节按宿主架构筛选。lib/ 采用 INF 的 lxss 别名，若同包的原文件名被 INF 用作加载器别名，真实厂商文件仍保留在 drivers/PackageDir 下。其余 Linux ELF（包括组件驱动）按文件名导出。合并不同显卡、伴随组件或微软运行库时，已有同名文件只接受相同 SHA-256，冲突立即报错。按 ELF 头选择架构，不能从 INF 文件夹中的 amd64 或 arm64 字符串推断文件架构。
+## 宿主包闭包、ELF 动态解析与去 PE 瘦身
 
-在根目录写 device.json。每个对象描述一张已绑定的物理 GPU，同型号重复时以完整 PnP 设备标识选卡。
+1. **PnP 闭包定根**：同时支持 `Display` 与 `ComputeAccelerator` 两类可分区设备，按物理 PnP 实例 ID 合并重复的 Hyper-V 分区接口路径（如主接口与 `\GPUPARAV`）。对每张已选卡，收集主绑定 INF、PnP 已应用的扩展包（`DEVPKEY_Device_ExtendedConfigurationIds`）、递归的 `SoftwareComponent` 子设备包，以及当前生效 `InfSection`（含 `Needs` 关联节）声明的 `CopyINF` 伴随包。多版本伴随包候选依次按内嵌 INF 摘要、已绑定 PnP 组件身份、主包 `DriverVer` 消歧；仍无法唯一确定时立即报错。若同一包内含多套子目录变体，以 `UserModeDriverNameWsl` 所在相对目录限定作用域。
+2. **按文件头筛选与精简复制**：遍历闭包包目录，跳过重解析点：
+   - **目标 Linux ELF**：64 位小端、`e_machine` 匹配目标来宾、`e_type` 为 `2` 或 `3`，原样保留在 `drivers/<PackageDir>/<RelPath>`。结合 `e_type == 2` 或 `PT_INTERP` / `DF_1_PIE`（无 `SONAME` 且无 `.so` 后缀）识别可执行工具（如 `nvidia-smi`、`nvidia-ngx-updater`）。
+   - **异构协处理器 ELF**：非目标架构的 ELF（如 Qualcomm Hexagon ADSP/CDSP `.so`、NVIDIA RISC-V GSP 固件）静默跳过不入盘；仅当被 `UserModeDriverNameWsl` 或 INF `lxss\lib` 显式指向时报错。
+   - **Windows 专有载荷剔除**：经 `MZ` 与 `PE\0\0` 双重签名确认的 Windows PE 二进制（`.dll`、`.sys`、`.exe`）、目录签名缓存（`.cat`、`.pnf`）及 `dxg_on_android.cab` 默认不拷入 `drivers/`；其余所有非 PE 数据文件（如 `nvcubins.bin`、`.bin`、`.json`、`.inf`）按原相对路径完整保留。
+3. **动态段（`PT_DYNAMIC`）公开名与 Loader 裁决**：解析每个目标 ELF 的 `DT_SONAME` 与全部 `DT_NEEDED`，结合原文件名与适用架构节 `11,lxss\lib` 的显式 INF 别名生成 `/usr/lib/wsl/lib` 公开名表：
+   - 同作用域内 `*_loader.so*` 对同 `SONAME` 与去 `_loader` 词干拥有最高优先级（例如 `libcuda.so`、`libcuda.so.1`、`libcuda.so.1.1` 均指向 `libcuda_loader.so`，`libnvidia-ml.so`、`libnvidia-ml.so.1` 均指向 `libnvidia-ml_loader.so`）；被 loader 接管的底层实现文件仅保留在 `drivers/<PackageDir>/` 下供 loader 按路径加载，不直接平铺进 `lib/`，避免来宾 `ldconfig` 反向覆盖软链。
+   - 非 `lib*` 前缀但带有不同 `DT_SONAME` 的运行库（如高通 X1/X2 的 `qcgpuarm64compilercore.so -> liba4xcompiler.so`、AMD 的 `amdxc64.so -> amdxc64.so.1`）自动发布其 `DT_SONAME` 映射，弥补 `ldconfig` 只扫描 `lib*` 文件名的限制。
+   - 跨包、跨卡合并时，同一公开名只接受相同 SHA-256，内容冲突或覆盖微软基础库名称立即报错。
+   - 对所有目标 ELF 校验包内 `DT_NEEDED` 依赖闭包；缺失厂商内部 `.so` 时在宿主侧直接阻断制盘。
+
+## `device.json` 与双向兼容落盘
+
+在根目录写 `device.json`。在保留 `schemaVersion: 1` 原有 `adapters` 字段的同时，推荐附带单源相对链接表 `links` 与可执行工具列表 `executables`：
 
 ```json
-{"schemaVersion":1,"arch":"x86_64","adapters":[{"device":"PCI\\VEN_8086&DEV_9A49...","name":"Intel Iris Xe","version":"32.0.101.6876","package":"iigd_dch.inf_amd64_..."}]}
+{
+  "schemaVersion": 1,
+  "arch": "x86_64",
+  "adapters": [
+    {
+      "device": "PCI\\VEN_8086&DEV_9A49...",
+      "name": "Intel(R) Iris(R) Xe Graphics",
+      "version": "32.0.101.6876",
+      "package": "iigd_dch.inf_amd64_..."
+    }
+  ],
+  "links": {
+    "libigd12umd64.so": "../drivers/iigd_dch.inf_amd64_.../libigd12umd64.so",
+    "libigdfcl.so.2": "../drivers/iigd_dch.inf_amd64_.../libigdfcl.so"
+  },
+  "executables": []
+}
 ```
 
-生成卷标 GPUPV 的 UDF 光盘，校验目标 VM 的 GPU 分区集合与用户选择相同后挂载。PowerShell 示例：
+- **新版单源模式**（默认）：当来宾安装器支持 `links` 物化时，ISO 的 `lib/` 仅存放 3 个微软运行库，厂商 ELF 仅在 `drivers/<PackageDir>/...` 保存一份；来宾 `gpupv-guest install` 校验目标位于 `drivers/` 内且架构匹配后，在 `/opt/hyperv-linux-gpupv/lib/` 下生成相对符号链接并赋予工具 `0755` 权限。
+- **双向兼容回退**：
+  - 若宿主配合旧版部署包 ZIP 制盘（来宾脚本尚不支持 `links`），`gpupv-host.ps1` 自动将解析后的公开名实体文件写入 `lib/`；
+  - 若新版来宾安装器运行在仅含 `adapters` 与实体 `lib/` 的旧式 v1 光盘（如现有 ExHyperV 2.0.0 生成的介质）上，`gpupv-guest` 自动扫描 `drivers/` 的 ELF `PT_DYNAMIC` 补齐缺失的 `DT_SONAME`、无版本 loader 软链与工具执行权限。
+
+生成卷标 `GPUPV` 的 UDF 光盘，按规范化 PnP 实例集合核对目标 VM 的 GPU 分区后挂载。PowerShell 示例（支持 Windows PowerShell 5.1+ 与 PowerShell 7+）：
 
 ```powershell
 ./host/gpupv-host.ps1 list
@@ -34,20 +68,12 @@
 sudo mount -L GPUPV /mnt && sudo sh /mnt/setup
 ```
 
-已录入 MOK 或关闭 Secure Boot 时可一次完成。首次录入由管理员在 shim 菜单确认。安装后以 video 组普通用户执行 `gpupv-guest verify`，可选视频步骤使用 `--with-video`。卸载执行 `sudo gpupv-guest uninstall`。光盘上的私有宿主 UMD 仅用于该宿主的部署；公开源码归档与按架构发布的微软运行库部署包分别生成。
-
 ## 接入与验收
 
-Windows Dev Kit 2023 的新建 ARM64 来宾在 WMI 中读回高位基址 65024 MiB、高位大小 512 MiB、低位大小 512 MiB。以默认高位窗口结束地址 `E = base + size` 计算，实测可用配置为 `HighMmioGapBase = E − 32768`、`HighMmioGapSize = 32768 − 1024`、`LowMmioGapSize = 3584`，各值以 MiB 计。在这台宿主上高位窗口覆盖 [32768, 64512) MiB，顶部保留 1024 MiB，Adreno 计算回读 64/64。[WMI 与计算记录](../artifacts/reports/arm64-expanded/mmio-trace/sampling.md)
+Windows Dev Kit 2023 的新建 ARM64 来宾在 WMI 中读回高位基址 65024 MiB、高位大小 512 MiB、低位大小 512 MiB。以默认高位窗口结束地址 `E = base + size` 计算，实测可用配置为 `HighMmioGapBase = E − 32768`、`HighMmioGapSize = 32768 − 1024`、`LowMmioGapSize = 3584`，各值以 MiB 计。在这台宿主上高位窗口覆盖 `[32768, 64512)` MiB，顶部保留 1024 MiB，Adreno 计算回读 64/64。[WMI 与计算记录](../artifacts/reports/arm64-expanded/mmio-trace/sampling.md)
 
-同一 `uname -r` 和 vermagic 可能对应不同的发行版内核 ABI。预编译模块还会与当前内核随附的 Hyper-V 模块比对共同引用的符号 CRC。发现差异后使用该来宾的内核头文件进行源码构建。[Ubuntu GA 与 HWE 对照](../artifacts/reports/arm64-expanded/ubuntu-26.04-ga/abi-comparison.txt)
+同一 `uname -r` 和 `vermagic` 可能对应不同的发行版内核 ABI。预编译模块还会与当前内核随附的 Hyper-V 模块比对共同引用的符号 CRC。发现差异后使用该来宾的内核头文件进行源码构建。[Ubuntu GA 与 HWE 对照](../artifacts/reports/arm64-expanded/ubuntu-26.04-ga/abi-comparison.txt)
 
-本机驱动 30.0.4122.4000 在一次普通用户 D3D12 计算中成功打开三个微软运行库及两个 Qualcomm ELF 库。此结果仅覆盖这次计算的用户态路径。提取范围应随宿主驱动与工作负载验证。[实际打开的文件与原始 strace](../artifacts/reports/arm64-expanded/mmio-trace/sampling.md)
+来宾 `gpupv-guest doctor` 在安装前直接解析光盘内微软运行库与厂商 ELF 的 `DT_NEEDED` 及 `DT_VERNEED` 符号版本（如 `GLIBC_2.29`、`GLIBCXX_3.4.26`），对照来宾系统库的 `DT_VERDEF` 导出版本：包内厂商依赖缺失或微软核心库 ABI 不满足时直接阻断安装；单卡/多卡厂商库相对旧版来宾系统库的符号版本缺口作为明确 ABI 诊断输出，并在 `gpupv-guest verify` 失败时附带精确根因。
 
-ExHyperV 先按目标来宾架构选择 ZIP，用同一发行版本的 SHA256SUMS 校验整包，再校验 manifest 中的每个 SHA-256。合盘时保留 guest/d3d12-compute，设置 Linux 可执行权限由安装器完成。可用 `python3 tests/check-bundle.py <zip> <arch>` 在解包前执行与 CI 一致的契约检查。
-
-来宾按 uname -m 和 uname -r 精确匹配模块，并用 modinfo 复核 name、vermagic、srcversion。匹配时只需 Python、kmod、udev 等运行工具，可在无 gcc、make 和 headers 的系统安装。未命中时从 kernel/ 编译，需要对应内核头与编译器。Secure Boot 已关闭时跳过 MOK；开启时使用本地受信任密钥和 OpenSSL CMS 签名预编译模块。首次信任需管理员完成 MOK 录入。
-
-纯算力验收以普通用户执行 `gpupv-guest verify` 的退出码、硬件适配器标识及数量、逐卡数值回读为准。合盘时保留完整的宿主 PnP 实例 ID。PCI 使用十六进制厂商和设备号。本机 Adreno 的 ACPI 标识 `VEN_QCOM&DEV_0636` 对应 DXCore 的 `4d4f4351:36333630`。ARM64 本地版同时检查这两个 32 位值。Debian x86_64 双卡已有 D3D12、CUDA 和 OpenCL 数值证据，ARM64 Adreno 已实测 D3D12。[双卡原始输出](../artifacts/reports/phase1/final-ssh/compute.txt) · [Adreno 签名重启后的原始输出](../artifacts/reports/arm64-devkit-2023/signed-reboot.txt)
-
-本次成品 UDF 合盘、Secure Boot 受信任签名重启和卸载复核见[成品兼容性记录](../COMPATIBILITY.md)及[卸载后重启证据](../artifacts/reports/ci-bundle-ca173d3/clean.txt)。
+ExHyperV 先按目标来宾架构选择 ZIP，用同一发行版本的 `SHA256SUMS` 校验整包，再校验 `manifest.json` 中的每个 SHA-256。合盘时保留 `guest/d3d12-compute`，设置 Linux 可执行权限由安装器完成。可用 `python3 tests/check-bundle.py <zip> <arch>` 在解包前执行与 CI 一致的契约检查；在具备本地驱动语料库的机器上可用 `./tests/Test-DriverCorpusReplay.ps1 -CorpusRoot <corpus-dir>` 对四厂商解包语料执行合盘与依赖闭包回放验证。

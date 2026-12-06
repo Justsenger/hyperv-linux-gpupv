@@ -7,8 +7,12 @@ import argparse
 from collections import Counter
 import contextlib
 import ctypes.util
-import fcntl
-import grp
+try:
+    import fcntl
+    import grp
+except ImportError:
+    fcntl = None
+    grp = None
 import hashlib
 import json
 import os
@@ -16,8 +20,8 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import signal
 import stat
+import struct
 import subprocess as sp
 import sysconfig
 import tempfile
@@ -28,12 +32,38 @@ RELEASE = platform.release()
 HEADERS = Path("/lib/modules") / RELEASE / "build"
 WSL = Path("/usr/lib/wsl")
 REQUIRED = ("libdxcore.so", "libd3d12.so", "libd3d12core.so")
-os.environ["PATH"] = "/usr/sbin:/sbin:" + os.environ.get("PATH","/usr/bin:/bin")
+MACHINES = {"x86_64": 62, "aarch64": 183}
+SAFE_LEAF_RE = re.compile(r"^[A-Za-z0-9_+.-]+$")
+SO_NAME_RE = re.compile(r"\.so(?:\.\d+)*$")
+LOADER_SO_RE = re.compile(r"^(.+)_loader(\.so(?:\.\d+)*)$")
+GUEST_SYSTEM_LIB_PATTERNS = tuple(re.compile(p) for p in (
+    r"^ld-linux.*\.so(?:\.\d+)*$",
+    r"^libc\.so(?:\.\d+)*$",
+    r"^libm\.so(?:\.\d+)*$",
+    r"^libdl\.so(?:\.\d+)*$",
+    r"^libpthread\.so(?:\.\d+)*$",
+    r"^librt\.so(?:\.\d+)*$",
+    r"^libutil\.so(?:\.\d+)*$",
+    r"^libresolv\.so(?:\.\d+)*$",
+    r"^libstdc\+\+\.so(?:\.\d+)*$",
+    r"^libgcc_s\.so(?:\.\d+)*$",
+    r"^libz\.so(?:\.\d+)*$",
+    r"^libedit\.so(?:\.\d+)*$",
+    r"^libtinfo\.so(?:\.\d+)*$",
+    r"^libncursesw?\.so(?:\.\d+)*$",
+    r"^libexpat\.so(?:\.\d+)*$",
+    r"^libdrm(?:_[A-Za-z0-9]+)?\.so(?:\.\d+)*$",
+    r"^libva(?:-drm|-x11|-wayland)?\.so(?:\.\d+)*$",
+    r"^libX11(?:-xcb)?\.so(?:\.\d+)*$",
+    r"^libxcb(?:-[A-Za-z0-9]+)?\.so(?:\.\d+)*$",
+    r"^libwayland-(?:client|server|egl)\.so(?:\.\d+)*$",
+))
+os.environ["PATH"] = "/usr/sbin:/sbin:" + os.environ.get("PATH", "/usr/bin:/bin")
 
 
 def mesa_files():
     triplet = sysconfig.get_config_var("MULTIARCH")
-    dirs = [Path("/usr/lib64/dri"),Path("/usr/lib/dri")]
+    dirs = [Path("/usr/lib64/dri"), Path("/usr/lib/dri")]
     if triplet:
         dirs.append(Path("/usr/lib") / triplet / "dri")
     return [p for p in (d / "d3d12_drv_video.so" for d in dirs) if p.is_file()]
@@ -43,12 +73,20 @@ def fail(reason):
     raise RuntimeError(reason)
 
 
-def copy_install_tree(source,dest):
-    shutil.copytree(source,dest,copy_function=shutil.copyfile)
-    for directory,_,files in os.walk(dest):
-        os.chmod(directory,0o755)
+def is_safe_leaf(name):
+    return isinstance(name, str) and bool(SAFE_LEAF_RE.fullmatch(name)) and name not in (".", "..")
+
+
+def is_guest_system_lib(name):
+    return any(p.fullmatch(name) for p in GUEST_SYSTEM_LIB_PATTERNS)
+
+
+def copy_install_tree(source, dest):
+    shutil.copytree(source, dest, copy_function=shutil.copyfile)
+    for directory, _, files in os.walk(dest):
+        os.chmod(directory, 0o755)
         for name in files:
-            os.chmod(os.path.join(directory,name),0o644)
+            os.chmod(os.path.join(directory, name), 0o644)
 
 
 def secure_boot():
@@ -118,9 +156,458 @@ def elf(path, arch, types):
     with path.open("rb") as f:
         h = f.read(64)
     if (len(h) != 64 or h[:6] != b"\x7fELF\x02\x01" or
-        int.from_bytes(h[16:18],"little") not in types or
-        int.from_bytes(h[18:20],"little") != {"x86_64":62,"aarch64":183}.get(arch)):
+        int.from_bytes(h[16:18], "little") not in types or
+        int.from_bytes(h[18:20], "little") != MACHINES.get(arch)):
         fail("ELF architecture/type mismatch: " + str(path))
+
+
+def inspect_elf(path):
+    path = Path(path)
+    try:
+        with path.open("rb") as f:
+            header = f.read(64)
+            if len(header) < 4 or header[:4] != b"\x7fELF":
+                return None
+            if len(header) < 64 or header[4] != 2 or header[5] != 1:
+                return {"supported": False}
+            e_type, e_machine = struct.unpack_from("<HH", header, 16)
+            if e_machine not in (62, 183) or e_type not in (1, 2, 3):
+                return {"supported": False, "type": e_type, "machine": e_machine}
+            if e_type == 1:
+                return {
+                    "supported": True, "type": e_type, "machine": e_machine,
+                    "is_executable": False, "soname": None, "needed": [],
+                    "verneeds": {}, "verdefs": set(),
+                }
+            e_phoff = struct.unpack_from("<Q", header, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", header, 54)
+            f.seek(0, os.SEEK_END)
+            file_len = f.tell()
+            if e_phnum <= 0 or e_phnum > 512 or e_phentsize < 56 or e_phoff + e_phentsize * e_phnum > file_len:
+                fail(f"Corrupt ELF program headers: {path}")
+            f.seek(e_phoff)
+            ph_buf = f.read(e_phentsize * e_phnum)
+
+            loads = []
+            dyn_off, dyn_sz = -1, 0
+            has_interp = False
+            for i in range(e_phnum):
+                pos = i * e_phentsize
+                p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack_from("<IIQQQQQQ", ph_buf, pos)
+                if p_offset + p_filesz > file_len:
+                    fail(f"ELF segment exceeds file bounds: {path}")
+                if p_type == 1 and p_filesz > 0:
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == 2:
+                    dyn_off, dyn_sz = p_offset, p_filesz
+                elif p_type == 3:
+                    has_interp = True
+
+            def va_to_offset(va):
+                for vaddr, offset, filesz in loads:
+                    if vaddr <= va < vaddr + filesz:
+                        return offset + (va - vaddr), filesz - (va - vaddr)
+                return -1, 0
+
+            soname = None
+            needed = []
+            verneeds = {}
+            verdefs = set()
+            df_1_pie = False
+
+            if dyn_off >= 0 and dyn_sz >= 16:
+                f.seek(dyn_off)
+                dyn_buf = f.read(dyn_sz)
+                strtab_va = None
+                strsz = 0
+                soname_idx = None
+                needed_idx = []
+                verneed_va, verneed_num = None, 0
+                verdef_va, verdef_num = None, 0
+
+                for dpos in range(0, len(dyn_buf) - 15, 16):
+                    d_tag, d_val = struct.unpack_from("<qQ", dyn_buf, dpos)
+                    if d_tag == 0:
+                        break
+                    if d_tag == 1:
+                        needed_idx.append(d_val)
+                    elif d_tag == 5:
+                        strtab_va = d_val
+                    elif d_tag == 10:
+                        strsz = d_val
+                    elif d_tag == 14:
+                        soname_idx = d_val
+                    elif d_tag == 0x6FFFFFFB and (d_val & 0x08000000):
+                        df_1_pie = True
+                    elif d_tag == 0x6FFFFFFC:
+                        verdef_va = d_val
+                    elif d_tag == 0x6FFFFFFD:
+                        verdef_num = d_val
+                    elif d_tag == 0x6FFFFFFE:
+                        verneed_va = d_val
+                    elif d_tag == 0x6FFFFFFF:
+                        verneed_num = d_val
+
+                if strtab_va is not None and strsz > 0:
+                    str_off, rem = va_to_offset(strtab_va)
+                    if str_off < 0 or strsz > rem or str_off + strsz > file_len:
+                        fail(f"Invalid ELF DT_STRTAB mapping: {path}")
+                    f.seek(str_off)
+                    str_buf = f.read(strsz)
+
+                    def read_str(idx, check_leaf=True):
+                        if idx < 0 or idx >= len(str_buf):
+                            fail(f"Out-of-bounds ELF string offset: {path}")
+                        end = str_buf.find(b"\x00", idx)
+                        if end < 0:
+                            fail(f"Unterminated ELF dynamic string: {path}")
+                        s = str_buf[idx:end].decode("utf-8", errors="strict")
+                        if check_leaf and not is_safe_leaf(s):
+                            fail(f"Unsafe ELF dynamic name '{s}' in {path}")
+                        return s
+
+                    if soname_idx is not None:
+                        soname = read_str(soname_idx)
+                    needed = [read_str(i) for i in needed_idx]
+
+                    if verneed_va is not None and verneed_num > 0:
+                        vn_off, _ = va_to_offset(verneed_va)
+                        for _ in range(min(verneed_num, 256)):
+                            if vn_off < 0 or vn_off + 16 > file_len:
+                                break
+                            f.seek(vn_off)
+                            _vn_ver, vn_cnt, vn_file, vn_aux, vn_next = struct.unpack("<HHIII", f.read(16))
+                            lib_name = read_str(vn_file, check_leaf=False)
+                            req_vers = verneeds.setdefault(lib_name, set())
+                            aux_off = vn_off + vn_aux
+                            for _ in range(min(vn_cnt, 512)):
+                                if aux_off < 0 or aux_off + 16 > file_len:
+                                    break
+                                f.seek(aux_off)
+                                _vna_hash, vna_flags, _vna_other, vna_name, vna_next = struct.unpack("<IHHII", f.read(16))
+                                if not (vna_flags & 0x2):
+                                    req_vers.add(read_str(vna_name, check_leaf=False))
+                                if not vna_next:
+                                    break
+                                aux_off += vna_next
+                            if not vn_next:
+                                break
+                            vn_off += vn_next
+
+                    if verdef_va is not None and verdef_num > 0:
+                        vd_off, _ = va_to_offset(verdef_va)
+                        for _ in range(min(verdef_num, 1024)):
+                            if vd_off < 0 or vd_off + 20 > file_len:
+                                break
+                            f.seek(vd_off)
+                            _vd_ver, vd_flags, _vd_ndx, vd_cnt, _vd_hash, vd_aux, vd_next = struct.unpack("<HHHHIII", f.read(20))
+                            if vd_cnt > 0 and not (vd_flags & 0x1):
+                                aux_off = vd_off + vd_aux
+                                if 0 <= aux_off and aux_off + 8 <= file_len:
+                                    f.seek(aux_off)
+                                    vda_name, _vda_next = struct.unpack("<II", f.read(8))
+                                    verdefs.add(read_str(vda_name, check_leaf=False))
+                            if not vd_next:
+                                break
+                            vd_off += vd_next
+
+            is_exec = (e_type == 2) or (
+                e_type == 3 and (has_interp or df_1_pie) and not soname and not SO_NAME_RE.search(path.name)
+            )
+            return {
+                "supported": True, "type": e_type, "machine": e_machine,
+                "is_executable": is_exec, "soname": soname, "needed": needed,
+                "verneeds": verneeds, "verdefs": verdefs,
+            }
+    except OSError:
+        return None
+
+
+def synthesize_driver_links(drivers_root, arch):
+    expected_machine = MACHINES[arch]
+    drivers_root = Path(drivers_root)
+    if not drivers_root.is_dir():
+        return {}, set()
+    scopes = {}
+    for root, _, files in os.walk(drivers_root):
+        for fname in sorted(files):
+            fpath = Path(root) / fname
+            if fpath.is_symlink():
+                continue
+            meta = inspect_elf(fpath)
+            if not meta or not meta.get("supported") or meta["machine"] != expected_machine or meta["type"] not in (2, 3):
+                continue
+            rel = fpath.relative_to(drivers_root).as_posix()
+            scope_key = str(Path(rel).parent)
+            scopes.setdefault(scope_key, []).append({
+                "path": fpath,
+                "rel": rel,
+                "name": fname,
+                "sha256": digest(fpath),
+                "soname": meta["soname"],
+                "is_executable": meta["is_executable"],
+            })
+
+    claims = {}
+    executables = set()
+
+    def add_claim(pub, item):
+        if is_safe_leaf(pub) and pub not in REQUIRED:
+            claims.setdefault(pub, []).append(item)
+
+    for items in scopes.values():
+        loader_sonames = set()
+        loader_stems = set()
+        for item in items:
+            m = LOADER_SO_RE.match(item["name"])
+            if m:
+                loader_stems.add(m.group(1) + ".so")
+                if item["soname"]:
+                    loader_sonames.add(item["soname"])
+
+        for item in items:
+            if item["is_executable"]:
+                executables.add(item["name"])
+            m = LOADER_SO_RE.match(item["name"])
+            if m:
+                stem = m.group(1) + ".so"
+                add_claim(item["name"], item)
+                if item["soname"]:
+                    add_claim(item["soname"], item)
+                add_claim(stem, item)
+                continue
+
+            shadowed = bool(item["soname"] and item["soname"] in loader_sonames) or any(
+                item["name"] == ls or item["name"].startswith(ls + ".") for ls in loader_stems
+            )
+            if shadowed:
+                continue
+            add_claim(item["name"], item)
+            if item["soname"]:
+                add_claim(item["soname"], item)
+
+    links = {}
+    for pub, cands in sorted(claims.items()):
+        loaders = [c for c in cands if LOADER_SO_RE.match(c["name"])]
+        pool = loaders if loaders else cands
+        hashes = {c["sha256"] for c in pool}
+        if len(hashes) != 1:
+            fail(f"Conflicting vendor library candidates for {pub}")
+        winner = sorted(pool, key=lambda c: c["rel"])[0]
+        links[pub] = "../drivers/" + winner["rel"]
+    return links, executables
+
+
+def validate_and_resolve_link(base_root, pub_name, rel_target, arch):
+    if not is_safe_leaf(pub_name) or pub_name in REQUIRED:
+        fail(f"Invalid driver link name in device.json: {pub_name}")
+    if (not isinstance(rel_target, str) or "\\" in rel_target or "\0" in rel_target
+            or not rel_target.startswith("../drivers/")):
+        fail(f"Unsafe driver link target for {pub_name}: {rel_target}")
+    drivers_real = (base_root / "drivers").resolve()
+    target_path = (base_root / "lib" / rel_target).resolve()
+    try:
+        target_path.relative_to(drivers_real)
+    except ValueError:
+        fail(f"Driver link escapes drivers directory: {pub_name} -> {rel_target}")
+    if not target_path.is_file() or target_path.is_symlink():
+        fail(f"Missing driver link target for {pub_name}: {rel_target}")
+    elf(target_path, arch, (2, 3))
+    return target_path
+
+
+def materialize_driver_links(home, device, arch):
+    lib_dir = home / "lib"
+    drivers_dir = home / "drivers"
+    explicit_links = device.get("links")
+    explicit_execs = set(device.get("executables") or ())
+
+    # Mark executable ELFs inside drivers/ and lib/ with 0755.
+    for scan_dir in (drivers_dir, lib_dir):
+        if not scan_dir.is_dir():
+            continue
+        for root, _, files in os.walk(scan_dir):
+            for fname in files:
+                fpath = Path(root) / fname
+                if fpath.is_symlink():
+                    continue
+                meta = inspect_elf(fpath)
+                if meta and meta.get("supported") and (meta["is_executable"] or fname in explicit_execs):
+                    fpath.chmod(0o755)
+
+    if isinstance(explicit_links, dict) and explicit_links:
+        links_map = explicit_links
+    else:
+        links_map, auto_execs = synthesize_driver_links(drivers_dir, arch)
+        explicit_execs |= auto_execs
+
+    for pub_name, rel_target in sorted(links_map.items()):
+        target_path = validate_and_resolve_link(home, pub_name, rel_target, arch)
+        if pub_name in explicit_execs:
+            target_path.chmod(0o755)
+        dest = lib_dir / pub_name
+        if os.path.lexists(dest):
+            if dest.is_symlink():
+                if os.readlink(dest) == rel_target:
+                    continue
+                dest.unlink()
+            else:
+                # If a loader owns this name in a legacy v1 ISO, replace any non-matching file; otherwise verify digest.
+                if LOADER_SO_RE.match(target_path.name) and digest(dest) != digest(target_path):
+                    dest.unlink()
+                elif digest(dest) == digest(target_path):
+                    continue
+                else:
+                    fail(f"Conflicting library file in {dest}")
+        dest.symlink_to(rel_target)
+
+
+def discover_guest_system_libs(arch):
+    found = {}
+    expected_machine = MACHINES.get(arch)
+    arch_tag = "AArch64" if arch == "aarch64" else "x86-64"
+    if shutil.which("ldconfig"):
+        res = sp.run(["ldconfig", "-p"], stdout=sp.PIPE, stderr=sp.DEVNULL, universal_newlines=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.match(r"^\s*(\S+)\s+\(([^)]*)\)\s*=>\s*(\S+)\s*$", line)
+                if not m:
+                    continue
+                soname, attrs, path_str = m.groups()
+                if ("x86-64" in attrs or "AArch64" in attrs) and arch_tag not in attrs:
+                    continue
+                p = Path(path_str)
+                if soname not in found and p.is_file():
+                    found[soname] = p
+    triplet = sysconfig.get_config_var("MULTIARCH")
+    search_dirs = [Path("/lib64"), Path("/usr/lib64"), Path("/lib"), Path("/usr/lib")]
+    if triplet:
+        search_dirs = [Path("/lib") / triplet, Path("/usr/lib") / triplet] + search_dirs
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(d):
+                if entry.name not in found and entry.is_file():
+                    p = Path(entry.path)
+                    meta = inspect_elf(p)
+                    if meta and meta.get("supported") and meta["machine"] == expected_machine:
+                        found[entry.name] = p
+    return found
+
+
+def audit_elf_abi(bundle_root, device, arch):
+    expected_machine = MACHINES.get(arch)
+    if not expected_machine:
+        return [], []
+    hard_errors = []
+    abi_notices = []
+    explicit_links = device.get("links")
+    public_names = set(REQUIRED)
+    if isinstance(explicit_links, dict) and explicit_links:
+        for pub, rel in explicit_links.items():
+            validate_and_resolve_link(bundle_root, pub, rel, arch)
+            public_names.add(pub)
+    else:
+        synth_links, _ = synthesize_driver_links(bundle_root / "drivers", arch)
+        public_names.update(synth_links.keys())
+
+    if (bundle_root / "lib").is_dir():
+        for entry in os.scandir(bundle_root / "lib"):
+            if entry.is_file():
+                public_names.add(entry.name)
+
+    same_dir_names = {}
+    core_elfs = []
+    vendor_elfs = []
+
+    for name in REQUIRED:
+        p = bundle_root / "lib" / name
+        if p.is_file():
+            meta = inspect_elf(p)
+            if meta and meta.get("supported") and meta["machine"] == expected_machine:
+                core_elfs.append((f"lib/{name}", p, meta))
+
+    for card in adapters(device):
+        pkg_dir = bundle_root / "drivers" / card["package"]
+        if not pkg_dir.is_dir():
+            continue
+        for root, _, files in os.walk(pkg_dir):
+            dir_key = Path(root).resolve()
+            bucket = same_dir_names.setdefault(dir_key, set())
+            for fname in sorted(files):
+                fpath = Path(root) / fname
+                if fpath.is_symlink():
+                    continue
+                meta = inspect_elf(fpath)
+                if not meta or not meta.get("supported") or meta["machine"] != expected_machine or meta["type"] not in (2, 3):
+                    continue
+                bucket.add(fname)
+                if meta["soname"]:
+                    bucket.add(meta["soname"])
+                    public_names.add(meta["soname"])
+                public_names.add(fname)
+                rel_label = fpath.relative_to(bundle_root).as_posix()
+                vendor_elfs.append((rel_label, fpath, meta))
+
+    guest_libs = discover_guest_system_libs(arch)
+    verdef_cache = {}
+
+    def exported_versions(lib_path):
+        resolved = lib_path.resolve()
+        if resolved not in verdef_cache:
+            m = inspect_elf(resolved)
+            verdef_cache[resolved] = m["verdefs"] if (m and m.get("supported")) else set()
+        return verdef_cache[resolved]
+
+    def check_target(label, fpath, meta, is_core):
+        local_bucket = same_dir_names.get(fpath.parent.resolve(), set())
+        for req in meta["needed"]:
+            if req in public_names or req in local_bucket:
+                continue
+            if not is_guest_system_lib(req):
+                hard_errors.append(f"Missing vendor ELF dependency '{req}' required by {label}.")
+                continue
+            if req not in guest_libs:
+                msg = f"{label} requires guest library '{req}', which was not found in guest library paths."
+                if is_core:
+                    hard_errors.append(msg)
+                else:
+                    abi_notices.append(msg)
+        for req_lib, req_vers in sorted(meta["verneeds"].items()):
+            if req_lib in public_names or req_lib in local_bucket or not is_guest_system_lib(req_lib):
+                continue
+            if req_lib not in guest_libs:
+                continue
+            provided = exported_versions(guest_libs[req_lib])
+            if not provided:
+                continue
+            missing_vers = sorted(req_vers - provided)
+            if missing_vers:
+                msg = f"{label} requires {', '.join(missing_vers)} from {req_lib} (not provided by guest {guest_libs[req_lib]})."
+                if is_core:
+                    hard_errors.append(msg)
+                else:
+                    abi_notices.append(msg)
+
+    for label, fpath, meta in core_elfs:
+        check_target(label, fpath, meta, is_core=True)
+    for label, fpath, meta in vendor_elfs:
+        check_target(label, fpath, meta, is_core=False)
+
+    return hard_errors, list(dict.fromkeys(abi_notices))
+
+
+def has_nvidia_smi(bundle_root, device):
+    if (bundle_root / "lib/nvidia-smi").is_file():
+        return True
+    links_map = device.get("links")
+    if isinstance(links_map, dict) and "nvidia-smi" in links_map:
+        return True
+    for card in adapters(device):
+        if (bundle_root / "drivers" / card["package"] / "nvidia-smi").is_file():
+            return True
+    return False
 
 
 def bundle_info():
@@ -166,30 +653,30 @@ def prebuilt_abi_mismatch(module):
 
 
 def prebuilt(meta):
-    if BUNDLE == HOME and (HOME/"install.json").is_file():
+    if BUNDLE == HOME and (HOME / "install.json").is_file():
         info = check_owner()
         if info.get("complete") and info["release"] == RELEASE and not info.get("dkms"):
-            path = HOME/"dxgkrnl.ko"
+            path = HOME / "dxgkrnl.ko"
             if digest(path) != info["module_sha256"]:
                 fail("Installed module checksum mismatch")
             return path
         return None
     if meta is None:
         return None
-    entries = json.loads((BUNDLE/"prebuilt/index.json").read_text())
+    entries = json.loads((BUNDLE / "prebuilt/index.json").read_text())
     if entries != meta["kernels"]:
         fail("Prebuilt index differs from deployment manifest")
     matches = [item for item in entries if item["release"] == RELEASE and item["arch"] == meta["arch"]]
     if not matches:
         return None
-    path = BUNDLE/"prebuilt"/meta["arch"]/RELEASE/"dxgkrnl.ko"
+    path = BUNDLE / "prebuilt" / meta["arch"] / RELEASE / "dxgkrnl.ko"
     if len(matches) != 1 or digest(path) != matches[0]["sha256"]:
         fail("Prebuilt module checksum mismatch")
     elf(path, meta["arch"], (1,))
-    for field in ("name","vermagic","srcversion"):
-        actual = sp.check_output(["modinfo","-F",field,str(path)],universal_newlines=True).strip()
+    for field in ("name", "vermagic", "srcversion"):
+        actual = sp.check_output(["modinfo", "-F", field, str(path)], universal_newlines=True).strip()
         if actual != matches[0][field]:
-            fail("Prebuilt module metadata mismatch: "+field)
+            fail("Prebuilt module metadata mismatch: " + field)
     if matches[0]["name"] != "dxgkrnl" or matches[0]["vermagic"].split()[0] != RELEASE:
         fail("Incompatible prebuilt module")
     mismatch = prebuilt_abi_mismatch(path)
@@ -202,6 +689,7 @@ def prebuilt(meta):
 
 def doctor():
     problems = []
+    abi_notices = []
     try:
         libc = os.confstr("CS_GNU_LIBC_VERSION") or ""
     except (ValueError, OSError):
@@ -219,7 +707,7 @@ def doctor():
     module = prebuilt(meta)
     tools = ["modprobe", "modinfo", "depmod", "ldconfig", "udevadm"]
     if module is None:
-        conf = HEADERS/"include/config/auto.conf"
+        conf = HEADERS / "include/config/auto.conf"
         compiler = "clang" if conf.exists() and "CONFIG_CC_IS_CLANG=y" in conf.read_text() else "gcc"
         release_files = (HEADERS / "include/generated/utsrelease.h", HEADERS / "include/config/kernel.release")
         if not any(p.is_file() and RELEASE in re.findall(r'[^"\s]+', p.read_text()) for p in release_files):
@@ -227,7 +715,7 @@ def doctor():
         tools += ["make", compiler]
     if RELEASE.startswith("5.4.") and "Ubuntu" in platform.version():
         problems.append("Ubuntu 5.4 GA kernel lacks required pin_user_pages_fast API. Upgrade to an Ubuntu HWE kernel and reboot.")
-    if not any(p.read_text().strip()=="0x008e" and (p.parent/"vendor").read_text().strip()=="0x1414"
+    if not any(p.read_text().strip() == "0x008e" and (p.parent / "vendor").read_text().strip() == "0x1414"
                for p in Path("/sys/bus/pci/devices").glob("*/device")):
         driver = Path("/sys/bus/vmbus/drivers/hv_pci")
         if not driver.exists() and shutil.which("modinfo") and sp.run(
@@ -256,21 +744,28 @@ def doctor():
                     head = f.read(64)
             if (len(head) != 64 or head[:6] != b"\x7fELF\x02\x01" or
                 int.from_bytes(head[16:18], "little") != 3 or
-                int.from_bytes(head[18:20], "little") != {"x86_64":62,"aarch64":183}.get(arch)):
+                int.from_bytes(head[18:20], "little") != MACHINES.get(arch)):
                 problems.append(f"Microsoft runtime {name} is missing or has the wrong ELF architecture. Rebuild media with the matching {arch} bundle.")
+        missing_dirs = False
         for card in adapters(device):
-            if not (BUNDLE/"drivers"/card["package"]).is_dir():
+            if not (BUNDLE / "drivers" / card["package"]).is_dir():
                 problems.append("Host GPU driver directory missing from media: " + card["package"])
+                missing_dirs = True
         if meta:
             for name in REQUIRED:
-                if digest(BUNDLE/"lib"/name) != meta["libraries"][name]:
+                if digest(BUNDLE / "lib" / name) != meta["libraries"][name]:
                     fail("Runtime library checksum mismatch: " + name)
-            probe = BUNDLE/"guest/d3d12-compute"
-            elf(probe, arch, (2,3))
+            probe = BUNDLE / "guest/d3d12-compute"
+            elf(probe, arch, (2, 3))
             if digest(probe) != meta["probeSha256"]:
                 fail("Compute probe checksum mismatch")
+        if not missing_dirs and device["arch"] == arch and libc.startswith("glibc "):
+            elf_errors, abi_notices = audit_elf_abi(BUNDLE, device, arch)
+            problems.extend(elf_errors)
     if problems:
         fail("Preflight check failed:\n  - " + "\n  - ".join(problems))
+    for note in abi_notices[:6]:
+        print(f"ABI notice: {note}", file=sys.stderr, flush=True)
     print(f"{libc}, {platform.machine()}, kernel {RELEASE}, preflight OK", flush=True)
     return module
 
@@ -360,10 +855,10 @@ def signing_pair(dkms=False):
         if not (key.is_file() and cert.is_file()):
             fail(f"Ubuntu DKMS signing requires both {key} and {cert}.")
         pairs = [(key, cert)]
-    available = [(k,c) for k,c in pairs if k.is_file() and c.is_file()]
+    available = [(k, c) for k, c in pairs if k.is_file() and c.is_file()]
     if not available and shutil.which("dkms"):
         sp.run(["dkms", "generate_mok"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        available = [(k,c) for k,c in pairs if k.is_file() and c.is_file()]
+        available = [(k, c) for k, c in pairs if k.is_file() and c.is_file()]
     if not available:
         key, cert = pairs[-1]
         key.parent.mkdir(mode=0o700, exist_ok=True)
@@ -372,19 +867,19 @@ def signing_pair(dkms=False):
         if os.path.lexists(key) or os.path.lexists(cert):
             fail(f"Incomplete MOK key pair found in {key.parent}. Inspect or clean up existing key files.")
         with tempfile.TemporaryDirectory(dir=str(key.parent)) as tmp:
-            private, public = Path(tmp)/key.name, Path(tmp)/cert.name
-            sp.run(["openssl","req","-new","-x509","-newkey","rsa:3072","-nodes",
-                    "-days","3650","-subj","/CN=GPU-PV module signing/",
-                    "-addext","extendedKeyUsage=codeSigning","-keyout",str(private),
-                    "-outform","DER","-out",str(public)], check=True)
+            private, public = Path(tmp) / key.name, Path(tmp) / cert.name
+            sp.run(["openssl", "req", "-new", "-x509", "-newkey", "rsa:3072", "-nodes",
+                    "-days", "3650", "-subj", "/CN=GPU-PV module signing/",
+                    "-addext", "extendedKeyUsage=codeSigning", "-keyout", str(private),
+                    "-outform", "DER", "-out", str(public)], check=True)
             private.chmod(0o600)
             private.rename(key)
             public.rename(cert)
-        available.append((key,cert))
+        available.append((key, cert))
     # mokutil --test-key has returned nonzero even for an enrolled MOK on Debian.
     # Compare the actual DER certificate exported from the firmware MOK list.
     with tempfile.TemporaryDirectory() as exported:
-        sp.run(["mokutil","--export"], cwd=exported, check=True)
+        sp.run(["mokutil", "--export"], cwd=exported, check=True)
         trusted = {p.read_bytes() for p in Path(exported).glob("*.der")}
         for key, cert in available:
             if cert.read_bytes() in trusted:
@@ -410,8 +905,8 @@ def uninstall():
         return
     print("Uninstalling GPU-PV kernel module, udev rules, and /usr/lib/wsl links...", flush=True)
     info = check_owner()
-    dkms = info.get("dkms",False)
-    paths = links(info["release"],dkms,info.get("nv_smi",False))
+    dkms = info.get("dkms", False)
+    paths = links(info["release"], dkms, info.get("nv_smi", False))
     for dest, src in paths.items():
         if os.path.lexists(dest) and not owned_path(dest, src, info):
             fail(f"Refusing to remove unmanaged file at {dest}. Check ownership before retrying.")
@@ -422,7 +917,7 @@ def uninstall():
         if os.path.lexists(source):
             if source.resolve() != HOME / "kernel":
                 fail("Existing DKMS registration for gpupv-dxgkrnl/0.1 points elsewhere. Inspect DKMS before uninstalling.")
-            sp.run(["dkms","remove","gpupv-dxgkrnl/0.1","--all"],check=True)
+            sp.run(["dkms", "remove", "gpupv-dxgkrnl/0.1", "--all"], check=True)
     for dest, src in paths.items():
         if owned_path(dest, src, info):
             dest.unlink()
@@ -441,16 +936,16 @@ def install(dkms=False, with_video=False):
     module = prebuilt(meta)
     dkms = dkms and module is None
     pair = signing_pair(dkms=dkms) if secure_boot() else None
-    nv_smi = (BUNDLE / "lib/nvidia-smi").is_file()
-    paths = links(RELEASE,dkms,nv_smi)
     device = json.loads((BUNDLE / "device.json").read_text())
+    nv_smi = has_nvidia_smi(BUNDLE, device)
+    paths = links(RELEASE, dkms, nv_smi)
     cards_label = ", ".join(card["name"] for card in adapters(device))
     if os.path.lexists(HOME):
         info = check_owner()
-        if ((info["release"] == RELEASE or dkms) and info.get("dkms",False) == dkms
-            and info.get("bundle_version") == (meta and meta["version"]) and info.get("with_video",False)==with_video
+        if ((info["release"] == RELEASE or dkms) and info.get("dkms", False) == dkms
+            and info.get("bundle_version") == (meta and meta["version"]) and info.get("with_video", False) == with_video
             and info["device"] == device and info.get("complete")
-            and all(owned_path(d, s, info) and s.exists() for d,s in paths.items())):
+            and all(owned_path(d, s, info) and s.exists() for d, s in paths.items())):
             for dest, src in paths.items():
                 if src == HOME / "dxgkrnl.ko" and dest.is_symlink():
                     publish_module(src, dest, info)
@@ -469,7 +964,7 @@ def install(dkms=False, with_video=False):
             fail("DKMS mode requested, but 'dkms' is not installed. Install dkms from your distribution packages.")
         if Path("/var/lib/dkms/gpupv-dxgkrnl/0.1").exists():
             fail("Existing DKMS registration gpupv-dxgkrnl/0.1 found. Inspect or remove it before installing.")
-    if Path("/sys/module/dxgkrnl").exists() or sp.run(["modinfo","dxgkrnl"],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode == 0:
+    if Path("/sys/module/dxgkrnl").exists() or sp.run(["modinfo", "dxgkrnl"], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
         fail("An existing dxgkrnl module is already present on this kernel. Verify its origin before replacing it.")
     route = "prebuilt module" if module is not None else ("DKMS source build" if dkms else "source build")
     print(f"[1/4] Module strategy for kernel {RELEASE}: {route}.", flush=True)
@@ -487,49 +982,51 @@ def install(dkms=False, with_video=False):
                     sp.run(["sh", str(build / "build"), str(HEADERS)], check=True)
                 except sp.CalledProcessError as err:
                     fail(f"Kernel module build failed for {RELEASE} (exit {err.returncode}). Verify headers at {HEADERS} match the running kernel.")
-                module = build/"drivers/hv/dxgkrnl/dxgkrnl.ko"
+                module = build / "drivers/hv/dxgkrnl/dxgkrnl.ko"
         if not dkms and pair:
-            sign_target = Path(temp)/"signed.ko"
+            sign_target = Path(temp) / "signed.ko"
             shutil.copyfile(module, sign_target)
-            sp.run([sys.executable,str(BUNDLE/"guest/sign-module.py"),*map(str,pair),str(sign_target)],check=True)
+            sp.run([sys.executable, str(BUNDLE / "guest/sign-module.py"), *map(str, pair), str(sign_target)], check=True)
             module = sign_target
         HOME.parent.mkdir(exist_ok=True)
         HOME.mkdir(mode=0o755)
-        info = dict(device=device, bundle_version=meta and meta["version"], with_video=with_video, release=RELEASE, dkms=dkms, nv_smi=nv_smi, created_dirs=[], complete=False)
+        info = dict(device=device, bundle_version=meta and meta["version"], with_video=with_video,
+                    release=RELEASE, dkms=dkms, nv_smi=nv_smi, created_dirs=[], complete=False)
         record_install(info)
         try:
             for n in ("lib", "drivers"):
-                copy_install_tree(BUNDLE/n, HOME/n)
-            copy_install_tree(BUNDLE/"guest", HOME/"guest")
-            shutil.copyfile(BUNDLE/"device.json", HOME/"device.json")
+                copy_install_tree(BUNDLE / n, HOME / n)
+            copy_install_tree(BUNDLE / "guest", HOME / "guest")
+            shutil.copyfile(BUNDLE / "device.json", HOME / "device.json")
             if meta:
-                shutil.copyfile(BUNDLE/"manifest.json", HOME/"manifest.json")
-            (HOME/"guest/gpupv-guest").chmod(0o755)
-            if (HOME/"guest/d3d12-compute").exists():
-                (HOME/"guest/d3d12-compute").chmod(0o755)
+                shutil.copyfile(BUNDLE / "manifest.json", HOME / "manifest.json")
+            (HOME / "guest/gpupv-guest").chmod(0o755)
+            if (HOME / "guest/d3d12-compute").exists():
+                (HOME / "guest/d3d12-compute").chmod(0o755)
             elif shutil.which("g++"):
                 headers = HOME / "guest/directx-headers/include"
                 sp.run(["g++", "-O2", "-std=c++17", "-DINITGUID",
-                        "-I", str(headers), "-I", str(headers/"wsl/stubs"),
-                        str(HOME/"guest/d3d12-compute.cpp"), "-o", str(HOME/"guest/d3d12-compute"),
+                        "-I", str(headers), "-I", str(headers / "wsl/stubs"),
+                        str(HOME / "guest/d3d12-compute.cpp"), "-o", str(HOME / "guest/d3d12-compute"),
                         "-ldl"], check=True)
-            smi = HOME/"lib/nvidia-smi"
+            materialize_driver_links(HOME, device, platform.machine())
+            smi = HOME / "lib/nvidia-smi"
             if smi.exists():
-                smi.chmod(0o755)
+                smi.resolve().chmod(0o755)
             if dkms:
-                copy_install_tree(build,HOME/"kernel")
+                copy_install_tree(build, HOME / "kernel")
                 if pair:
-                    (HOME/"signing-key-path").write_text(str(pair[0]))
-                    (HOME/"signing-cert-path").write_text(str(pair[1]))
+                    (HOME / "signing-key-path").write_text(str(pair[0]))
+                    (HOME / "signing-cert-path").write_text(str(pair[1]))
             else:
-                shutil.copyfile(module, HOME/"dxgkrnl.ko")
-                (HOME/"dxgkrnl.ko").chmod(0o644)
-            vgem = with_video and sp.run(["modinfo","vgem"],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode == 0
-            (HOME/"modules.conf").write_text("dxgkrnl\n" + ("vgem\n" if vgem else ""))
-            (HOME/"order.conf").write_text("softdep vgem pre: dxgkrnl\n")
-            (HOME/"device.rules").write_text('KERNEL=="dxg", GROUP="video", MODE="0660", TAG+="uaccess"\n'
-                                             'ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x1414", ATTR{device}=="0x008e", RUN{builtin}+="kmod load dxgkrnl"\n')
-            (HOME/"loader.conf").write_text("/usr/lib/wsl/lib\n")
+                shutil.copyfile(module, HOME / "dxgkrnl.ko")
+                (HOME / "dxgkrnl.ko").chmod(0o644)
+            vgem = with_video and sp.run(["modinfo", "vgem"], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+            (HOME / "modules.conf").write_text("dxgkrnl\n" + ("vgem\n" if vgem else ""))
+            (HOME / "order.conf").write_text("softdep vgem pre: dxgkrnl\n")
+            (HOME / "device.rules").write_text('KERNEL=="dxg", GROUP="video", MODE="0660", TAG+="uaccess"\n'
+                                               'ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x1414", ATTR{device}=="0x008e", RUN{builtin}+="kmod load dxgkrnl"\n')
+            (HOME / "loader.conf").write_text("/usr/lib/wsl/lib\n")
             for dest, src in paths.items():
                 missing = []
                 d = dest.parent
@@ -538,7 +1035,7 @@ def install(dkms=False, with_video=False):
                     d = d.parent
                 for d in reversed(missing):
                     d.mkdir()
-                    info["created_dirs"].insert(0,str(d))
+                    info["created_dirs"].insert(0, str(d))
                     record_install(info)
                 if src == HOME / "dxgkrnl.ko":
                     publish_module(src, dest, info)
@@ -546,17 +1043,17 @@ def install(dkms=False, with_video=False):
                     dest.symlink_to(src)
             if dkms:
                 try:
-                    sp.run(["dkms","add","gpupv-dxgkrnl/0.1"],check=True)
-                    sp.run(["dkms","install","gpupv-dxgkrnl/0.1","-k",RELEASE],check=True)
+                    sp.run(["dkms", "add", "gpupv-dxgkrnl/0.1"], check=True)
+                    sp.run(["dkms", "install", "gpupv-dxgkrnl/0.1", "-k", RELEASE], check=True)
                 except sp.CalledProcessError as err:
                     fail(f"DKMS build/install failed for {RELEASE} (exit {err.returncode}). Check DKMS build logs above.")
-            sp.run(["depmod","-a",RELEASE],check=True)
-            sp.run(["ldconfig"],check=True)
-            sp.run(["udevadm","control","--reload"],check=True)
+            sp.run(["depmod", "-a", RELEASE], check=True)
+            sp.run(["ldconfig"], check=True)
+            sp.run(["udevadm", "control", "--reload"], check=True)
             load_trusted()
             if vgem:
                 sp.run(["modprobe", "vgem"], check=True)
-            sp.run(["udevadm","settle","--timeout=10"],check=True)
+            sp.run(["udevadm", "settle", "--timeout=10"], check=True)
             if not Path("/dev/dxg").is_char_device():
                 fail("Module loaded, but /dev/dxg was not created. Check the VM GPU partition assignment.")
             info["complete"] = True
@@ -568,22 +1065,32 @@ def install(dkms=False, with_video=False):
             raise
 
 
+def abi_failure_context(device):
+    _, notices = audit_elf_abi(HOME, device, platform.machine())
+    if not notices:
+        return ""
+    return "\nDetected host driver ABI mismatches on this guest:\n  - " + "\n  - ".join(notices[:8])
+
+
 def check_device():
     if os.getuid() == 0:
         fail("Run 'gpupv-guest verify' as a non-root user in the 'video' group, not as root.")
     if not Path("/dev/dxg").is_char_device():
         fail("/dev/dxg character device not found. Verify dxgkrnl is loaded and a GPU partition is assigned to this VM.")
     try:
-        with open("/dev/dxg","rb+",buffering=0):
+        with open("/dev/dxg", "rb+", buffering=0):
             pass
     except PermissionError:
         fail("Permission denied opening /dev/dxg. Add your user to the 'video' group (sudo usermod -aG video $USER) and start a new login session.")
     device = check_owner()["device"]
-    print("boot_id={} uid={} gpu={}".format(Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-          os.getuid(), ", ".join(card["name"] for card in adapters(device))),flush=True)
-    smi = HOME/"lib/nvidia-smi"
+    print("boot_id={} uid={} gpu={}".format(Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+          os.getuid(), ", ".join(card["name"] for card in adapters(device))), flush=True)
+    smi = HOME / "lib/nvidia-smi"
     if smi.is_file():
-        sp.run([str(smi),"--query-gpu=name,driver_version,memory.total","--format=csv"],check=True)
+        try:
+            sp.run([str(smi), "--query-gpu=name,driver_version,memory.total", "--format=csv"], check=True)
+        except sp.CalledProcessError as err:
+            fail(f"nvidia-smi failed (exit {err.returncode}).{abi_failure_context(device)}")
     return device
 
 
@@ -609,71 +1116,73 @@ def verify_adapter_ids(cards, output):
 
 def verify(with_video=False, va_runtime=None):
     device = check_device()
-    guest = HOME/"guest"
-    result = sp.run([str(guest/"d3d12-compute")], stdout=sp.PIPE, universal_newlines=True)
+    guest = HOME / "guest"
+    result = sp.run([str(guest / "d3d12-compute")], stdout=sp.PIPE, universal_newlines=True)
     print(result.stdout, end="", flush=True)
     if result.returncode:
-        fail(f"D3D12 compute probe failed (exit {result.returncode}). Possible causes: guest glibc too old for host driver (e.g. Qualcomm ARM64 needs glibc 2.29+), missing host WSL driver files, or invalid VM MMIO/GPU partition.")
-    verify_adapter_ids(adapters(device), result.stdout)
-    if ctypes.util.find_library("cuda") or (HOME/"lib/libcuda.so.1").is_file():
+        fail(f"D3D12 compute probe failed (exit {result.returncode}).{abi_failure_context(device)}")
+    try:
+        verify_adapter_ids(adapters(device), result.stdout)
+    except RuntimeError as err:
+        fail(f"{err}{abi_failure_context(device)}")
+    if ctypes.util.find_library("cuda") or (HOME / "lib/libcuda.so.1").is_file():
         try:
-            sp.run([sys.executable,str(guest/"cuda-compute.py")],check=True)
+            sp.run([sys.executable, str(guest / "cuda-compute.py")], check=True)
         except sp.CalledProcessError as err:
-            fail(f"CUDA compute verification failed (exit {err.returncode}). Check host NVIDIA driver compatibility and /usr/lib/wsl/lib.")
+            fail(f"CUDA compute verification failed (exit {err.returncode}).{abi_failure_context(device)}")
     if ctypes.util.find_library("OpenCL"):
-        rc = sp.run([sys.executable,str(guest/"intel-opencl.py")]).returncode
-        if rc not in (0,77):
-            fail(f"GPU OpenCL compute failed (exit {rc}). Verify GPU OpenCL ICD configuration and confirm non-GPU system ICDs are not interfering.")
+        rc = sp.run([sys.executable, str(guest / "intel-opencl.py")]).returncode
+        if rc not in (0, 77):
+            fail(f"GPU OpenCL compute failed (exit {rc}).{abi_failure_context(device)}")
     if with_video:
-        env=os.environ.copy()
+        env = os.environ.copy()
         if va_runtime:
-            runtime=Path(va_runtime).resolve()
-            env["PATH"]=str(runtime)+":"+env["PATH"]
-            env["LIBVA_DRIVERS_PATH"]=str(runtime/"lib")
-        if (HOME/"lib/nvidia-smi").is_file():
-            sp.run(["sh",str(guest/"verify-codec")],env=env,check=True)
-        if list((HOME/"drivers").glob("*/libigd12dxva64.so")):
-            sp.run(["sh",str(guest/"verify-intel-codec")],env=env,check=True)
+            runtime = Path(va_runtime).resolve()
+            env["PATH"] = str(runtime) + ":" + env["PATH"]
+            env["LIBVA_DRIVERS_PATH"] = str(runtime / "lib")
+        if (HOME / "lib/nvidia-smi").is_file():
+            sp.run(["sh", str(guest / "verify-codec")], env=env, check=True)
+        if list((HOME / "drivers").glob("*/libigd12dxva64.so")):
+            sp.run(["sh", str(guest / "verify-intel-codec")], env=env, check=True)
     print("All compute verification checks passed.", flush=True)
 
 
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument("action", choices=("doctor","install","check","verify","uninstall"))
-    parser.add_argument("--dkms",action="store_true",help="use DKMS for installation and future kernel builds")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("doctor", "install", "check", "verify", "uninstall"))
+    parser.add_argument("--dkms", action="store_true", help="use DKMS for installation and future kernel builds")
     parser.add_argument("--va-runtime", help="use an isolated Intel VA-API userspace directory for verify")
-    parser.add_argument("--with-video",action="store_true")
-    args=parser.parse_args()
-    action=args.action
+    parser.add_argument("--with-video", action="store_true")
+    args = parser.parse_args()
+    action = args.action
     if args.va_runtime and action != "verify":
         parser.error("--va-runtime requires verify")
-    if action in ("doctor","install"):
+    if action in ("doctor", "install"):
         matched = preflight()
         if action == "doctor":
             route = f"prebuilt module ({RELEASE})" if matched is not None else f"source build using {HEADERS}"
             print(f"Module route: {route}", flush=True)
     if action == "verify":
-        verify(args.with_video or bool(args.va_runtime),args.va_runtime)
+        verify(args.with_video or bool(args.va_runtime), args.va_runtime)
     if action == "check":
         check_device()
-    if action in ("install","uninstall"):
+    if action in ("install", "uninstall"):
         if os.geteuid():
             fail("Install and uninstall require root privileges (use sudo).")
         os.umask(0o022)
-        lock = os.open("/run",os.O_RDONLY | os.O_DIRECTORY)
+        lock = os.open("/run", os.O_RDONLY | os.O_DIRECTORY)
         try:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            if action=="install":
-                install(args.dkms,args.with_video)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if action == "install":
+                install(args.dkms, args.with_video)
             else:
                 uninstall()
         finally:
             os.close(lock)
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError,OSError,ValueError,sp.CalledProcessError) as e:
+    except (RuntimeError, OSError, ValueError, sp.CalledProcessError) as e:
         sys.exit(str(e))
-
