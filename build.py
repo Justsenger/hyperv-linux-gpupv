@@ -15,7 +15,7 @@ if sys.argv[1:2] == ["bundle"]:
 
 root = Path(__file__).resolve().parent
 inputs = [".gitignore", ".gitattributes", "README.md", "LICENSE", "COMPATIBILITY.md", "PROGRESS.md", "build.py", "host",
-          "guest", "kernel", "release", "targets", ".github", "tests", "docs", "artifacts/reports", "artifacts/state.json"]
+          "guest", "kernel", "release", "targets", ".github", "tests", "docs"]
 files = []
 for name in inputs:
     p = root / name

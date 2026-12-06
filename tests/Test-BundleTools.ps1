@@ -90,9 +90,13 @@ function New-SyntheticPe {
 }
 
 Assert-BundleArchitecture @{ schemaVersion = 1; arch = 'aarch64' } 'aarch64'
+Assert-BundleArchitecture @{ schemaVersion = 2; arch = 'x86_64' } 'x86_64'
 $rejected = $false
-try { Assert-BundleArchitecture @{ schemaVersion = 1; arch = 'aarch64' } 'x86_64' } catch { $rejected = $true }
+try { Assert-BundleArchitecture @{ schemaVersion = 2; arch = 'aarch64' } 'x86_64' } catch { $rejected = $true }
 if (-not $rejected) { throw 'Wrong architecture accepted' }
+$rejectedBadSchema = $false
+try { Assert-BundleArchitecture @{ schemaVersion = 99; arch = 'x86_64' } 'x86_64' } catch { $rejectedBadSchema = $true }
+if (-not $rejectedBadSchema) { throw 'Unsupported schemaVersion accepted' }
 
 $tempRoot = New-UniqueTempDirectory 'linuxpv-contract-test-'
 try {
@@ -168,6 +172,14 @@ try {
     New-SyntheticElf64 -Path (Join-Path $nvPkg 'libnvidia-ml_loader.so') -Machine 62 -Soname 'libnvidia-ml.so.1' -Needed @('libc.so.6') -PayloadTag 33
     New-SyntheticElf64 -Path (Join-Path $nvPkg 'libnvidia-ml.so.1') -Machine 62 -Soname 'libnvidia-ml.so.1' -Needed @('libc.so.6') -PayloadTag 44
     New-SyntheticElf64 -Path (Join-Path $nvPkg 'nvidia-smi') -Type 2 -Machine 62 -Needed @('libc.so.6') -WithInterp -PayloadTag 55
+    # GPU device shader ELF (EM_CUDA = 190) and Wine/Proton NGX DLLs (_nvngx.dll) must be preserved in drivers/, while ordinary WDDM DLLs and RISC-V GSP firmware (243) are stripped.
+    New-SyntheticElf64 -Path (Join-Path $nvPkg 'kernel_sm89.cubin') -Machine 190 -PayloadTag 56
+    New-SyntheticElf64 -Path (Join-Path $nvPkg 'gsp_tu10x.bin') -Machine 243 -PayloadTag 57
+    New-SyntheticPe -Path (Join-Path $nvPkg '_nvngx.dll')
+    New-SyntheticPe -Path (Join-Path $nvPkg 'nvngx_dlss.dll')
+    New-SyntheticPe -Path (Join-Path $nvPkg 'nvwgf2umx.dll')
+    $nvSibDir = [IO.Directory]::CreateDirectory((Join-Path $nvPkg 'opencl')).FullName
+    New-SyntheticElf64 -Path (Join-Path $nvSibDir 'libnvidia-opencl.so.1') -Machine 62 -Soname 'libnvidia-opencl.so.1' -Needed @('libc.so.6') -PayloadTag 58
     [IO.File]::WriteAllBytes((Join-Path $nvPkg 'nvcubins.bin'), [byte[]](1, 2, 3, 4))
 
     $amdPkg = [IO.Directory]::CreateDirectory((Join-Path $tempRoot 'u0417693.inf_amd64_test')).FullName
@@ -196,8 +208,15 @@ try {
     }
     if ($dualPlan.Executables -notcontains 'nvidia-smi' -or
         $dualPlan.CopyEntries.DestRelPosix -notcontains 'nvinsi.inf_amd64_test/libcuda.so.1.1' -or
-        $dualPlan.CopyEntries.DestRelPosix -notcontains 'nvinsi.inf_amd64_test/nvcubins.bin') {
-        throw 'Executable detection or raw DriverStore file retention failed'
+        $dualPlan.CopyEntries.DestRelPosix -notcontains 'nvinsi.inf_amd64_test/nvcubins.bin' -or
+        $dualPlan.CopyEntries.DestRelPosix -notcontains 'nvinsi.inf_amd64_test/kernel_sm89.cubin' -or
+        $dualPlan.CopyEntries.DestRelPosix -notcontains 'nvinsi.inf_amd64_test/_nvngx.dll' -or
+        $dualPlan.CopyEntries.DestRelPosix -notcontains 'nvinsi.inf_amd64_test/nvngx_dlss.dll' -or
+        $dualPlan.CopyEntries.DestRelPosix -contains 'nvinsi.inf_amd64_test/nvwgf2umx.dll' -or
+        $dualPlan.CopyEntries.DestRelPosix -contains 'nvinsi.inf_amd64_test/gsp_tu10x.bin' -or
+        $dualPlan.Links.Contains('kernel_sm89.cubin') -or
+        $dualPlan.Links['libnvidia-opencl.so.1'] -cne '../drivers/nvinsi.inf_amd64_test/opencl/libnvidia-opencl.so.1') {
+        throw 'Executable detection, GPU shader ELF / NGX DLL preservation, or sibling subdir export failed'
     }
 
     # Test missing vendor DT_NEEDED rejection
@@ -212,7 +231,67 @@ try {
         $missingRejected = $true
     }
     if (-not $missingRejected) { throw 'Missing vendor DT_NEEDED was not rejected' }
-    'ELF PT_DYNAMIC SONAME, loader precedence, DSP/PE stripping, and DT_NEEDED closure: passed'
+
+    # Test Read-BundleMetadata on schemaVersion 2 solid archive
+    $v2ZipPath = Join-Path $tempRoot 'bundle-v2.zip'
+    $lib1 = Join-Path $tempRoot 'libdxcore.so'
+    $lib2 = Join-Path $tempRoot 'libd3d12.so'
+    $lib3 = Join-Path $tempRoot 'libd3d12core.so'
+    $prb = Join-Path $tempRoot 'probe'
+    $xzDummy = Join-Path $tempRoot 'modules.tar.xz'
+    New-SyntheticElf64 -Path $lib1 -Machine 62 -Soname 'libdxcore.so' -PayloadTag 1
+    New-SyntheticElf64 -Path $lib2 -Machine 62 -Soname 'libd3d12.so' -PayloadTag 2
+    New-SyntheticElf64 -Path $lib3 -Machine 62 -Soname 'libd3d12core.so' -PayloadTag 3
+    New-SyntheticElf64 -Path $prb -Type 2 -Machine 62 -WithInterp -PayloadTag 4
+    [IO.File]::WriteAllBytes($xzDummy, [byte[]](0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 1, 2, 3, 4))
+    $pinnedFixture = @(
+        [pscustomobject]@{ name = 'libdxcore.so'; sha256 = (Get-FileSha256Hex $lib1) },
+        [pscustomobject]@{ name = 'libd3d12.so'; sha256 = (Get-FileSha256Hex $lib2) },
+        [pscustomobject]@{ name = 'libd3d12core.so'; sha256 = (Get-FileSha256Hex $lib3) }
+    )
+    $xzSha = Get-FileSha256Hex $xzDummy
+    $prbSha = Get-FileSha256Hex $prb
+    $kernelsArr = @(@{
+        arch = 'x86_64'; release = '6.8.0-45-generic'; name = 'dxgkrnl';
+        vermagic = '6.8.0-45-generic SMP preempt mod_unload '; srcversion = 'ABC';
+        sha256 = ('a' * 64); targets = @('ubuntu-24.04')
+    })
+    $manifestObj = @{
+        schemaVersion = 2; arch = 'x86_64'; version = 'v0.3.0';
+        libraries = @{
+            'libdxcore.so' = $pinnedFixture[0].sha256;
+            'libd3d12.so' = $pinnedFixture[1].sha256;
+            'libd3d12core.so' = $pinnedFixture[2].sha256
+        };
+        probeSha256 = $prbSha;
+        modulesArchive = 'prebuilt/modules.tar.xz';
+        modulesSha256 = $xzSha;
+        kernels = $kernelsArr
+    }
+    $z = [IO.Compression.ZipFile]::Open($v2ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $lib1, 'lib/libdxcore.so') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $lib2, 'lib/libd3d12.so') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $lib3, 'lib/libd3d12core.so') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $prb, 'guest/d3d12-compute') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $xzDummy, 'prebuilt/modules.tar.xz') | Out-Null
+        $idxEntry = $z.CreateEntry('prebuilt/index.json')
+        $w1 = [IO.StreamWriter]::new($idxEntry.Open()); $w1.Write((ConvertTo-Json -InputObject $kernelsArr -Depth 5)); $w1.Dispose()
+        $manEntry = $z.CreateEntry('manifest.json')
+        $w2 = [IO.StreamWriter]::new($manEntry.Open()); $w2.Write((ConvertTo-Json -InputObject $manifestObj -Depth 6)); $w2.Dispose()
+    } finally {
+        $z.Dispose()
+    }
+    $zr = [IO.Compression.ZipFile]::OpenRead($v2ZipPath)
+    try {
+        $parsedMeta = Read-BundleMetadata $zr 'x86_64' $pinnedFixture
+        if ($parsedMeta['schemaVersion'] -ne 2 -or $parsedMeta['modulesSha256'] -cne $xzSha) {
+            throw 'Read-BundleMetadata v2 failed'
+        }
+    } finally {
+        $zr.Dispose()
+    }
+    'ELF PT_DYNAMIC SONAME, loader precedence, DSP/PE stripping, DT_NEEDED closure, and schemaVersion 2 bundle check: passed'
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force

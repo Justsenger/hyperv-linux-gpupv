@@ -107,8 +107,8 @@ function New-UniqueTempDirectory([string]$Prefix = 'gpupv-') {
 }
 
 function Assert-BundleArchitecture($Manifest, [string]$ExpectedArch) {
-    if ($Manifest.schemaVersion -ne 1 -or $Manifest.arch -cne $ExpectedArch) {
-        throw "部署包架构 $($Manifest.arch) 或版本格式不匹配。请选择 $ExpectedArch 包。"
+    if ($Manifest['schemaVersion'] -notin @(1, 2) -or $Manifest['arch'] -cne $ExpectedArch) {
+        throw "部署包架构 $($Manifest['arch']) 或版本格式不匹配。请选择 $ExpectedArch 包。"
     }
 }
 
@@ -190,10 +190,39 @@ function Read-BundleMetadata($Zip, [string]$ExpectedArch, $PinnedFiles) {
         if ($entry['release'] -notmatch '^[A-Za-z0-9][A-Za-z0-9.+_-]*$' -or
             $entry['arch'] -cne $ExpectedArch -or
             $entry['name'] -cne 'dxgkrnl' -or
+            $entry['sha256'] -notmatch '^[0-9a-f]{64}$' -or
             ([string]$entry['vermagic']).Split(' ')[0] -cne $entry['release']) {
             throw 'Invalid module metadata'
         }
-        Assert-Member "prebuilt/$ExpectedArch/$($entry['release'])/dxgkrnl.ko" $entry['sha256'] @(1)
+        if ($meta['schemaVersion'] -eq 1) {
+            Assert-Member "prebuilt/$ExpectedArch/$($entry['release'])/dxgkrnl.ko" $entry['sha256'] @(1)
+        }
+    }
+    if ($meta['schemaVersion'] -eq 2) {
+        $modArc = [string]$meta['modulesArchive']
+        $modSha = [string]$meta['modulesSha256']
+        if ($modArc -cne 'prebuilt/modules.tar.xz' -or $modSha -notmatch '^[0-9a-f]{64}$') {
+            throw 'Invalid solid modules archive metadata'
+        }
+        $xzEntry = $Zip.GetEntry($modArc)
+        if (-not $xzEntry) { throw "Missing bundle member $modArc" }
+        $xzStream = $xzEntry.Open()
+        try {
+            $magicRes = Read-ExactBytes $xzStream 6
+            if ($magicRes.BytesRead -ne 6 -or [BitConverter]::ToString($magicRes.Buffer, 0, 6) -ne 'FD-37-7A-58-5A-00') {
+                throw "Invalid XZ header on $modArc"
+            }
+        } finally {
+            $xzStream.Dispose()
+        }
+        $xzStream = $xzEntry.Open()
+        try {
+            if ((Get-StreamSha256Hex $xzStream) -ne $modSha) {
+                throw "Checksum mismatch: $modArc"
+            }
+        } finally {
+            $xzStream.Dispose()
+        }
     }
     return $meta
 }
@@ -534,18 +563,30 @@ function Build-LinuxDriverPlan {
                                     $stats.TargetElfCount++
                                 }
                             }
-                        } else {
+                        } elseif (-not $KeepWindowsFiles -and $null -ne $elfMeta.PSObject.Properties['Machine'] -and
+                                  ($elfMeta.Machine -in @(3, 40, 62, 164, 183, 243)) -and ($elfMeta.Machine -ne $expectedMachine)) {
+                            # Strip foreign CPU / Hexagon DSP (164) / RISC-V GSP firmware (243) ELFs, while keeping GPU shader ELFs (EM_CUDA=190, EM_INTELGT=205, EM_AMDGPU=224).
                             if ($countStats) { $stats.StrippedOtherElfBytes += $size }
+                        } else {
+                            if (-not $copyByDest.ContainsKey($destDriversRel)) {
+                                $copyByDest[$destDriversRel] = [pscustomobject]@{
+                                    SourcePath = $fInfo.FullName
+                                    DestRelPosix = $destDriversRel
+                                    IsExecutable = $false
+                                }
+                                if ($countStats) { $stats.KeptBytes += $size }
+                            }
                         }
                         continue
                     }
 
                     if (-not $KeepWindowsFiles) {
-                        if (Test-WindowsPeFile $fInfo.FullName) {
+                        $ext = $fInfo.Extension.ToLowerInvariant()
+                        $isPreservedNgxDll = ($ext -eq '.dll') -and ($fInfo.Name.IndexOf('nvngx', [StringComparison]::OrdinalIgnoreCase) -ge 0)
+                        if (-not $isPreservedNgxDll -and (Test-WindowsPeFile $fInfo.FullName)) {
                             if ($countStats) { $stats.StrippedPeBytes += $size }
                             continue
                         }
-                        $ext = $fInfo.Extension.ToLowerInvariant()
                         if ($ext -in @('.cat', '.pnf') -or $fInfo.Name -ieq 'dxg_on_android.cab') {
                             if ($countStats) { $stats.StrippedMetaBytes += $size }
                             continue

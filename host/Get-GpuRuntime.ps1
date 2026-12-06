@@ -95,7 +95,6 @@ Add-StorePackage $packages $primary.FullName
 $boundPackageNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 [void]$boundPackageNames.Add($primary.Name)
 
-$scopeByPackage = @{}
 $driverKey = (Get-PnpDeviceProperty -InstanceId $Card.Pnp -KeyName DEVPKEY_Device_Driver -ErrorAction Stop).Data
 $regPath = "HKLM:/SYSTEM/CurrentControlSet/Control/Class/$driverKey"
 $reg = Get-Item -LiteralPath $regPath
@@ -132,10 +131,6 @@ foreach ($name in ($reg.GetValueNames() | Where-Object { $_ -match 'WSL|OpenCLDr
         $pkgName = $parts[0]
         Add-StorePackage $packages (Join-Path $storeNorm $pkgName)
         [void]$boundPackageNames.Add($pkgName)
-        if ($name -ieq 'UserModeDriverNameWsl' -and $parts.Count -gt 2) {
-            $subScope = ($parts[1..($parts.Count - 2)] -join '\')
-            $scopeByPackage[$pkgName] = $subScope
-        }
     }
 }
 
@@ -321,17 +316,7 @@ foreach ($ref in $refs) {
 }
 
 $elfFiles = @(foreach ($kv in ($packages.GetEnumerator() | Sort-Object Name)) {
-    $pkgName = $kv.Key
-    $pkgPath = $kv.Value
-    $allInPkg = Get-TargetElfFilesInDirectory $pkgPath
-    if ($scopeByPackage.ContainsKey($pkgName)) {
-        $sc = $scopeByPackage[$pkgName]
-        $allInPkg = @($allInPkg | Where-Object {
-            $rel = $_.Substring($pkgPath.TrimEnd('\', '/').Length + 1)
-            (-not $rel.Contains('\')) -or $rel.StartsWith("$sc\", [StringComparison]::OrdinalIgnoreCase)
-        })
-    }
-    $allInPkg
+    Get-TargetElfFilesInDirectory $kv.Value
 })
 
 $umd = [bool](@($values['UserModeDriverNameWsl']) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) })
@@ -361,7 +346,6 @@ if ($Card.Pnp -like '*VEN_8086*') {
     primary = $primary.Name
     packages = @($packages.Values | Sort-Object)
     packageMap = $packages
-    scopeByPackage = $scopeByPackage
     registry = $values
     companions = @($companions)
     linuxFiles = $elfFiles

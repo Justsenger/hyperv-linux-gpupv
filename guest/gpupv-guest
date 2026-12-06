@@ -4,6 +4,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import atexit
 from collections import Counter
 import contextlib
 import ctypes.util
@@ -24,6 +25,7 @@ import stat
 import struct
 import subprocess as sp
 import sysconfig
+import tarfile
 import tempfile
 
 BUNDLE = Path(__file__).resolve().parents[1]
@@ -610,18 +612,75 @@ def has_nvidia_smi(bundle_root, device):
     return False
 
 
+_PREBUILT_STAGE_DIR = None
+_PREBUILT_CACHE = {}
+
+
 def bundle_info():
     path = BUNDLE / "manifest.json"
     if not path.exists():
         return None
     meta = json.loads(path.read_text())
-    if meta["schemaVersion"] != 1 or meta["arch"] != platform.machine():
+    if meta["schemaVersion"] not in (1, 2) or meta["arch"] != platform.machine():
         fail(f"Bundle arch ({meta['arch']}) or schemaVersion ({meta['schemaVersion']}) does not match guest ({platform.machine()}).")
     return meta
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_modules_archive(bundle_root, meta):
+    rel_archive = meta.get("modulesArchive")
+    expected_sha = meta.get("modulesSha256", "")
+    if rel_archive != "prebuilt/modules.tar.xz" or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        fail("Invalid modulesArchive metadata in manifest.json")
+    archive_path = Path(bundle_root) / rel_archive
+    if not archive_path.is_file():
+        fail("Missing prebuilt modules archive: " + str(archive_path))
+    with archive_path.open("rb") as af:
+        magic = af.read(6)
+    if magic != b"\xfd7zXZ\x00" or digest(archive_path) != expected_sha:
+        fail("Prebuilt modules archive checksum or header mismatch")
+    return archive_path, expected_sha
+
+
+def extract_prebuilt_module(bundle_root, meta, release):
+    global _PREBUILT_STAGE_DIR
+    bundle_root = Path(bundle_root)
+    arch = meta["arch"]
+    if meta["schemaVersion"] == 1:
+        return bundle_root / "prebuilt" / arch / release / "dxgkrnl.ko"
+    archive_path, expected_sha = verify_modules_archive(bundle_root, meta)
+    cache_key = (str(archive_path.resolve()), expected_sha, arch, release)
+    cached = _PREBUILT_CACHE.get(cache_key)
+    if cached and cached.is_file():
+        return cached
+    member_name = f"{arch}/{release}/dxgkrnl.ko"
+    try:
+        with tarfile.open(str(archive_path), mode="r:xz") as tf:
+            ti = tf.getmember(member_name)
+            if not ti.isfile() or ti.issym() or ti.islnk():
+                fail("Invalid tar member type for " + member_name)
+            extracted = tf.extractfile(ti)
+            if extracted is None:
+                fail("Unable to read tar member " + member_name)
+            ko_bytes = extracted.read()
+    except KeyError:
+        fail("Prebuilt module missing from archive: " + member_name)
+    except tarfile.CompressionError:
+        if not shutil.which("tar"):
+            fail("Python lzma support and 'tar' CLI are both unavailable to unpack modules.tar.xz")
+        ko_bytes = sp.check_output(["tar", "-xJf", str(archive_path), "-O", member_name])
+    if _PREBUILT_STAGE_DIR is None or not Path(_PREBUILT_STAGE_DIR).is_dir():
+        _PREBUILT_STAGE_DIR = tempfile.mkdtemp(prefix="gpupv-ko-")
+        atexit.register(shutil.rmtree, _PREBUILT_STAGE_DIR, True)
+    safe_tag = re.sub(r"[^A-Za-z0-9._+-]", "_", release)
+    out_path = Path(_PREBUILT_STAGE_DIR) / f"{arch}-{safe_tag}-dxgkrnl.ko"
+    out_path.write_bytes(ko_bytes)
+    out_path.chmod(0o644)
+    _PREBUILT_CACHE[cache_key] = out_path
+    return out_path
 
 
 def symbol_versions(module):
@@ -666,11 +725,15 @@ def prebuilt(meta):
     entries = json.loads((BUNDLE / "prebuilt/index.json").read_text())
     if entries != meta["kernels"]:
         fail("Prebuilt index differs from deployment manifest")
+    if meta["schemaVersion"] == 2:
+        verify_modules_archive(BUNDLE, meta)
     matches = [item for item in entries if item["release"] == RELEASE and item["arch"] == meta["arch"]]
     if not matches:
         return None
-    path = BUNDLE / "prebuilt" / meta["arch"] / RELEASE / "dxgkrnl.ko"
-    if len(matches) != 1 or digest(path) != matches[0]["sha256"]:
+    if len(matches) != 1:
+        fail("Prebuilt module checksum mismatch")
+    path = extract_prebuilt_module(BUNDLE, meta, RELEASE)
+    if not path.is_file() or digest(path) != matches[0]["sha256"]:
         fail("Prebuilt module checksum mismatch")
     elf(path, meta["arch"], (1,))
     for field in ("name", "vermagic", "srcversion"):

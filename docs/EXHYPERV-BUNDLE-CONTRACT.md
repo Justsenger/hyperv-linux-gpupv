@@ -1,25 +1,27 @@
-# ExHyperV 合盘契约 v1（含单源精简扩展）
+# ExHyperV 合盘契约 v2（固实模块包与单源精简扩展）
 
-每个 Release 提供 `linuxpv-bundle-x86_64-VERSION.zip`、`linuxpv-bundle-aarch64-VERSION.zip`、纯源码 ZIP 与 `SHA256SUMS`。先按清单校验完整 ZIP。Windows `OSArchitecture` 的 `X64` 对应 `x86_64`，`Arm64` 对应 `aarch64`。检查 ZIP 根的 `manifest.json`，拒绝不匹配的 `arch` 或不支持的 `schemaVersion`。
+每个 Release 提供单文件静态归档 `linuxpv-bundle-x86_64-VERSION.zip`、`linuxpv-bundle-aarch64-VERSION.zip`、纯源码 ZIP 与 `SHA256SUMS`（在线获取与离线导入共用同一静态 ZIP 资产）。先按清单校验完整 ZIP。Windows `OSArchitecture` 的 `X64` 对应 `x86_64`，`Arm64` 对应 `aarch64`。检查 ZIP 根的 `manifest.json`，拒绝不匹配的 `arch` 或不支持的 `schemaVersion`（当前主契约为 `2`，宿主与来宾同时向下兼容 `1`）。
 
 ```json
 {
-  "schemaVersion": 1, "arch": "aarch64", "version": "v1.0.0",
+  "schemaVersion": 2, "arch": "aarch64", "version": "v0.3.0",
   "libraries": {"libdxcore.so":"<sha256>", "libd3d12.so":"<sha256>", "libd3d12core.so":"<sha256>"},
   "probeSha256":"<sha256>",
+  "modulesArchive":"prebuilt/modules.tar.xz",
+  "modulesSha256":"<sha256>",
   "kernels":[{"arch":"aarch64","release":"<uname -r>","name":"dxgkrnl","vermagic":"<modinfo -F vermagic>","srcversion":"<modinfo -F srcversion>","sha256":"<sha256>","targets":["debian-12"]}]
 }
 ```
 
-将 ZIP 解到新的暂存目录。保留 `lib/`、`kernel/`、`guest/`、`prebuilt/index.json`、`prebuilt/ARCH/RELEASE/dxgkrnl.ko`、`LICENSE` 与根目录引导脚本 `setup`（转发至 `guest/setup`）。`prebuilt/index.json` 与 `manifest.kernels` 相同。ELF 为小端 64 位，`x86_64` 的 `e_machine` 为 `62`，`aarch64` 为 `183`；模块为 `ET_REL (1)`，运行库为 `ET_DYN (3)`，探针与工具可为 `ET_EXEC (2)` 或 `ET_DYN (3)`。
+将 ZIP 解到新的暂存目录。保留 `lib/`、`kernel/`、`guest/`、`prebuilt/index.json`、`prebuilt/modules.tar.xz`（`schemaVersion: 1` 为逐目录 `prebuilt/ARCH/RELEASE/dxgkrnl.ko`）、`LICENSE` 与根目录引导脚本 `setup`（转发至 `guest/setup`）。`prebuilt/index.json` 与 `manifest.kernels` 相同，记录经 `strip --strip-debug` 剥离 DWARF 调试段后的单模块 SHA-256。宿主侧直接校验 `prebuilt/modules.tar.xz` 的 XZ 魔数（`FD 37 7A 58 5A 00`）与 `modulesSha256` 并原样入盘；来宾侧 `gpupv-guest` 核对整包哈希后按需流式提取匹配当前 `uname -r` 的单个 `dxgkrnl.ko`，再执行单模块 SHA-256、ELF64 `ET_REL`、`modinfo` 与符号 CRC 校验。ELF 为小端 64 位，`x86_64` 的 `e_machine` 为 `62`，`aarch64` 为 `183`；模块为 `ET_REL (1)`，运行库为 `ET_DYN (3)`，探针与工具可为 `ET_EXEC (2)` 或 `ET_DYN (3)`。
 
 ## 宿主包闭包、ELF 动态解析与去 PE 瘦身
 
-1. **PnP 闭包定根**：同时支持 `Display` 与 `ComputeAccelerator` 两类可分区设备，按物理 PnP 实例 ID 合并重复的 Hyper-V 分区接口路径（如主接口与 `\GPUPARAV`）。对每张已选卡，收集主绑定 INF、PnP 已应用的扩展包（`DEVPKEY_Device_ExtendedConfigurationIds`）、递归的 `SoftwareComponent` 子设备包，以及当前生效 `InfSection`（含 `Needs` 关联节）声明的 `CopyINF` 伴随包。多版本伴随包候选依次按内嵌 INF 摘要、已绑定 PnP 组件身份、主包 `DriverVer` 消歧；仍无法唯一确定时立即报错。若同一包内含多套子目录变体，以 `UserModeDriverNameWsl` 所在相对目录限定作用域。
+1. **PnP 闭包定根**：同时支持 `Display` 与 `ComputeAccelerator` 两类可分区设备，按物理 PnP 实例 ID 合并重复的 Hyper-V 分区接口路径（如主接口与 `\GPUPARAV`）。对每张已选卡，收集主绑定 INF、PnP 已应用的扩展包（`DEVPKEY_Device_ExtendedConfigurationIds`）、递归的 `SoftwareComponent` 子设备包，以及当前生效 `InfSection`（含 `Needs` 关联节）声明的 `CopyINF` 伴随包。多版本伴随包候选依次按内嵌 INF 摘要、已绑定 PnP 组件身份、主包 `DriverVer` 消歧；仍无法唯一确定时立即报错。已安装 `FileRepository` 包目录按全包目录扫描，不做子目录裁剪。
 2. **按文件头筛选与精简复制**：遍历闭包包目录，跳过重解析点：
    - **目标 Linux ELF**：64 位小端、`e_machine` 匹配目标来宾、`e_type` 为 `2` 或 `3`，原样保留在 `drivers/<PackageDir>/<RelPath>`。结合 `e_type == 2` 或 `PT_INTERP` / `DF_1_PIE`（无 `SONAME` 且无 `.so` 后缀）识别可执行工具（如 `nvidia-smi`、`nvidia-ngx-updater`）。
-   - **异构协处理器 ELF**：非目标架构的 ELF（如 Qualcomm Hexagon ADSP/CDSP `.so`、NVIDIA RISC-V GSP 固件）静默跳过不入盘；仅当被 `UserModeDriverNameWsl` 或 INF `lxss\lib` 显式指向时报错。
-   - **Windows 专有载荷剔除**：经 `MZ` 与 `PE\0\0` 双重签名确认的 Windows PE 二进制（`.dll`、`.sys`、`.exe`）、目录签名缓存（`.cat`、`.pnf`）及 `dxg_on_android.cab` 默认不拷入 `drivers/`；其余所有非 PE 数据文件（如 `nvcubins.bin`、`.bin`、`.json`、`.inf`）按原相对路径完整保留。
+   - **异构 CPU/DSP 与 GPU 着色器 ELF 区分**：仅对非目标宿主 CPU 架构及已知协处理器固件黑名单（如 Qualcomm Hexagon DSP `EM_HEXAGON = 164`、NVIDIA 宿主侧 GSP 固件 `EM_RISCV = 243`）静默跳过不入盘；对 GPU 设备着色器容器 ELF（如 `EM_CUDA = 190`、`EM_INTELGT = 205`、`EM_AMDGPU = 224`）及其他未知数据型 ELF 默认原样保留在 `drivers/<PackageDir>/` 中（仅不导出到 `lib/` 软链）。
+   - **Windows 专有载荷剔除与 NGX 豁免**：经 `MZ` 与 `PE\0\0` 双重签名确认的 Windows PE 二进制（`.dll`、`.sys`、`.exe`）、目录签名缓存（`.cat`、`.pnf`）及 `dxg_on_android.cab` 默认不拷入 `drivers/`，但豁免保留 `*nvngx*.dll`（如 `_nvngx.dll`、`nvngx.dll`、`nvngx_dlss*.dll`）以兼顾未来 Wine / Proton DLSS 场景；其余所有非 PE 数据文件（如 `nvcubins.bin`、`nvoptix.bin`、`.bin`、`.json`、`.inf`）按原相对路径完整保留。
 3. **动态段（`PT_DYNAMIC`）公开名与 Loader 裁决**：解析每个目标 ELF 的 `DT_SONAME` 与全部 `DT_NEEDED`，结合原文件名与适用架构节 `11,lxss\lib` 的显式 INF 别名生成 `/usr/lib/wsl/lib` 公开名表：
    - 同作用域内 `*_loader.so*` 对同 `SONAME` 与去 `_loader` 词干拥有最高优先级（例如 `libcuda.so`、`libcuda.so.1`、`libcuda.so.1.1` 均指向 `libcuda_loader.so`，`libnvidia-ml.so`、`libnvidia-ml.so.1` 均指向 `libnvidia-ml_loader.so`）；被 loader 接管的底层实现文件仅保留在 `drivers/<PackageDir>/` 下供 loader 按路径加载，不直接平铺进 `lib/`，避免来宾 `ldconfig` 反向覆盖软链。
    - 非 `lib*` 前缀但带有不同 `DT_SONAME` 的运行库（如高通 X1/X2 的 `qcgpuarm64compilercore.so -> liba4xcompiler.so`、AMD 的 `amdxc64.so -> amdxc64.so.1`）自动发布其 `DT_SONAME` 映射，弥补 `ldconfig` 只扫描 `lib*` 文件名的限制。

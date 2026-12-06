@@ -46,11 +46,12 @@ jobs:
       - name: Record package inventory
         run: |
           python3 - <<'PY'
-          import glob, hashlib, json, zipfile
+          import glob, hashlib, json, os, zipfile
           path, = glob.glob("output/*.zip")
           with zipfile.ZipFile(path) as archive:
               m = json.loads(archive.read("manifest.json"))
-          print("PACKAGE", path, len(m["kernels"]), len(m["libraries"]), hashlib.sha256(open(path,"rb").read()).hexdigest())
+          size_mib = round(os.path.getsize(path) / 1048576, 2)
+          print("PACKAGE", path, f"{size_mib}MiB", f"schema={m['schemaVersion']}", len(m["kernels"]), len(m["libraries"]), hashlib.sha256(open(path,"rb").read()).hexdigest())
           PY
       - uses: actions/upload-artifact@v4
         with:

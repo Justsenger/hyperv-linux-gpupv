@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from release.bundle import check_elf
+from release.bundle import build as build_bundle, check_elf
 
 GUEST_MOD = runpy.run_path(str(ROOT / "guest/gpupv-guest"))
 
@@ -251,6 +251,88 @@ class Contract(unittest.TestCase):
                 materialize(root, device, "x86_64")
                 self.assertTrue((lib_dir / "libigc.so").is_symlink())
                 self.assertEqual(os.readlink(lib_dir / "libigc.so"), "../drivers/iigd_dch.inf_amd64_test/libigc.so")
+
+    def test_schema_v2_solid_bundle_and_guest_unpack(self):
+        verify_bundle = runpy.run_path(str(ROOT / "tests/check-bundle.py"))["verify"]
+        extract_ko = GUEST_MOD["extract_prebuilt_module"]
+        pinned = json.loads((ROOT / "host/wsl-runtime.json").read_text())
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            pool = d / "pool"
+            rt_cache = d / "rt"
+            out_dir = d / "out"
+            rt_cache.mkdir()
+            fake_libs = {}
+            for name in ("libdxcore.so", "libd3d12.so", "libd3d12core.so"):
+                blob = build_dynamic_elf(kind=3, machine=62, soname=name, needed=["libc.so.6"])
+                (rt_cache / name).write_bytes(blob)
+                fake_libs[name] = __import__("hashlib").sha256(blob).hexdigest()
+
+            probe_path = d / "probe"
+            probe_path.write_bytes(build_dynamic_elf(kind=2, machine=62, needed=["libc.so.6"], with_interp=True))
+
+            ko_rel = "6.8.0-45-generic"
+            ko_dir = pool / ko_rel
+            ko_dir.mkdir(parents=True)
+            ko_bytes = fixture(1, 62) + b"ko-payload-bytes" * 64
+            (ko_dir / "dxgkrnl.ko").write_bytes(ko_bytes)
+            ko_sha = __import__("hashlib").sha256(ko_bytes).hexdigest()
+            (ko_dir / "module.json").write_text(json.dumps({
+                "arch": "x86_64",
+                "target": "ubuntu-24.04",
+                "release": ko_rel,
+                "name": "dxgkrnl",
+                "vermagic": f"{ko_rel} SMP preempt mod_unload ",
+                "srcversion": "DEAD1234",
+                "sha256": ko_sha,
+            }))
+
+            fake_inventory = json.dumps({
+                "commit": pinned["commit"],
+                "files": [
+                    {"arch": "x86_64", "name": k, "path": k, "sha256": v}
+                    for k, v in fake_libs.items()
+                ],
+            })
+            orig_read_text = Path.read_text
+
+            def patched_read_text(self_path, *a, **kw):
+                if self_path.name == "wsl-runtime.json":
+                    return fake_inventory
+                return orig_read_text(self_path, *a, **kw)
+
+            with patch.object(Path, "read_text", patched_read_text):
+                bundle_zip = build_bundle("x86_64", "v0.3.0-test", pool, probe_path, out_dir, cache=rt_cache)
+                verified_releases = verify_bundle(bundle_zip, "x86_64")
+                self.assertEqual(verified_releases, [ko_rel])
+                with self.assertRaises(ValueError):
+                    verify_bundle(bundle_zip, "aarch64")
+
+            unpacked = d / "iso_root"
+            with __import__("zipfile").ZipFile(bundle_zip) as zf:
+                zf.extractall(unpacked)
+            meta = json.loads((unpacked / "manifest.json").read_text())
+            self.assertEqual(meta["schemaVersion"], 2)
+            self.assertEqual(meta["modulesArchive"], "prebuilt/modules.tar.xz")
+            self.assertTrue((unpacked / "prebuilt/modules.tar.xz").is_file())
+            self.assertFalse((unpacked / f"prebuilt/x86_64/{ko_rel}/dxgkrnl.ko").exists())
+
+            extracted_path = extract_ko(unpacked, meta, ko_rel)
+            self.assertEqual(extracted_path.read_bytes(), ko_bytes)
+
+            # Corrupting modules.tar.xz must fail verification immediately
+            bad_meta = dict(meta, modulesSha256="0" * 64)
+            with self.assertRaises(RuntimeError):
+                extract_ko(unpacked, bad_meta, ko_rel)
+
+            # Source archive must omit historical artifacts/reports bloat
+            src_out = d / "src_out"
+            subprocess.run([sys.executable, str(ROOT / "build.py"), "--output-dir", str(src_out)], check=True)
+            src_zip = src_out / "hyperv-linux-gpupv-source.zip"
+            with __import__("zipfile").ZipFile(src_zip) as sz:
+                self.assertFalse(any(n.startswith("artifacts/reports/") for n in sz.namelist()))
+            self.assertLess(src_zip.stat().st_size, 2 * 1024 * 1024)
 
     def test_native_matrix(self):
         plan = json.loads(subprocess.check_output([sys.executable, str(ROOT / "tests/container-matrix.py"), "--plan"]))

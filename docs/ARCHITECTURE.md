@@ -2,7 +2,7 @@
 
 Windows CLI 使用 Get-VMHostPartitionableGpu 枚举实例，合并同物理设备的重复分区路径，同时支持 Display 与 ComputeAccelerator 两类设备，并通过 PnP 绑定的主 INF、已应用的 Extension INF、递归 SoftwareComponent 子设备与生效节 CopyINF 构建驱动包闭包。按 ELF64 头与 PT_DYNAMIC 动态段识别目标架构共享库及无后缀可执行工具，解析 DT_SONAME、DT_NEEDED 与 loader 优先级生成公开名映射，默认剔除 Windows PE 二进制与异构协处理器 ELF 以精简体积。归档通过 OpenSSH 标准输入传输。ISO 使用 Windows IMAPI2FS。
 
-来宾安装先执行只读体检（含 ELF DT_NEEDED 闭包与来宾系统库 DT_VERDEF 符号版本核对），再复制源码到临时目录。Kbuild 使用目标内核的配置编译 C 探针，生成私有头文件。Linux 发行版名称不参与 API 选择。内核源码也提供 DKMS 配置，默认安装使用运行内核的 Kbuild 产物。
+来宾安装先执行只读体检（含 ELF DT_NEEDED 闭包与来宾系统库 DT_VERDEF 符号版本核对），命中预编译索引时从经 SHA-256 核验的固实包 `prebuilt/modules.tar.xz` 按需提取单个剥离调试符号后的 `dxgkrnl.ko`；未命中时复制源码到临时目录，由 Kbuild 使用目标内核配置编译 C 探针并生成私有头文件。Linux 发行版名称不参与 API 选择。内核源码也提供 DKMS 配置，默认安装使用运行内核的 Kbuild 产物。
 
 安装将运行库和精简驱动放入专用目录，按清单在 /opt/hyperv-linux-gpupv/lib 下生成指向 ../drivers/ 的相对符号链接（兼容旧版实体文件介质并自动补齐缺失 SONAME 软链），建立 /usr/lib/wsl、模块路径、udev、modules-load、modprobe 和 ld.so.conf.d 对应链接。已有目标路径会触发冲突保护。安装状态记录创建的父目录以支持清理。video 组与桌面 uaccess 管理设备权限。内核更新后需重新构建。Intel 的 VA-API 测试选用发行版 Mesa D3D12 后端，通过 vgem 提供无桌面 DRM 节点。
 

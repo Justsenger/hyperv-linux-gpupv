@@ -177,7 +177,6 @@ if ($Command -eq 'doctor') {
             Name = $rt.name
             InfSection = $rt.infSection
             Packages = $rt.packageMap
-            ScopeByPackage = $rt.scopeByPackage
         }
     })
     $planParams = @{ AdapterInputs = $adapterInputs; Arch = $Arch }
@@ -238,6 +237,12 @@ try {
         if ((Get-FileSha256Hex "$payload/guest/d3d12-compute") -ne $bundleMeta['probeSha256']) {
             throw 'Invalid probe checksum'
         }
+        if ($bundleMeta['schemaVersion'] -eq 2) {
+            $xzOnDisk = Join-Path $payload.FullName 'prebuilt/modules.tar.xz'
+            if (-not (Test-Path -LiteralPath $xzOnDisk) -or (Get-FileSha256Hex $xzOnDisk) -ne $bundleMeta['modulesSha256']) {
+                throw 'Invalid prebuilt modules archive checksum'
+            }
+        }
     } else {
         New-Item -ItemType Directory "$payload/lib" | Out-Null
         foreach ($n in $required) { Copy-Item -LiteralPath $libs[$n] -Destination "$payload/lib/$n" }
@@ -254,7 +259,6 @@ try {
             Name = $selected[$i].Name
             InfSection = $runtimes[$i].infSection
             Packages = $runtimes[$i].packageMap
-            ScopeByPackage = $runtimes[$i].scopeByPackage
         }
     })
     $planParams = @{ AdapterInputs = $adapterInputs; Arch = $Arch }
